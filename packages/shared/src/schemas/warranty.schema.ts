@@ -4,48 +4,87 @@ import { z } from 'zod';
  * GARANTIAS: el equipo que el cliente trae a la tienda por una falla. Reemplaza
  * la hoja de calculo "GARANTIAS" (un registro por radicado).
  *
- * Ciclo: Recibida -> En proveedor -> Lista para entregar -> Cerrada. Cerrar
- * pide COMO termino (reparada, cambio de equipo, devolucion o no procede). La
- * hoja solo distinguia "EN TRAMITE" (las tres primeras) y "CUMPLIDA".
+ * Ciclo: Recibida -> (En proveedor, solo si hace falta) -> Cerrada. Cerrar pide
+ * el MOTIVO (reparada, cambio de equipo, devolucion, no procede o uno que el
+ * equipo agregue). "Lista para entregar" se retiro: repetia lo de cerrar.
  */
-export const warrantyStatusSchema = z.enum(['received', 'at_supplier', 'ready', 'closed']);
+export const warrantyStatusSchema = z.enum(['received', 'at_supplier', 'closed']);
 export type WarrantyStatus = z.infer<typeof warrantyStatusSchema>;
 
 export const WARRANTY_STATUS_LABEL: Record<WarrantyStatus, string> = {
   received: 'Recibida',
   at_supplier: 'En proveedor',
-  ready: 'Lista para entregar',
   closed: 'Cerrada',
 };
 
-/** Orden del ciclo (la barra de pasos). */
-export const WARRANTY_STATUS_ORDER: WarrantyStatus[] = [
-  'received',
-  'at_supplier',
-  'ready',
-  'closed',
-];
+/**
+ * Nombre de un estado, tambien de los que ya no existen: la actividad de las
+ * garantias de prueba conserva "Lista para entregar".
+ */
+export function warrantyStatusLabel(status: string | null | undefined): string {
+  if (!status) return '—';
+  if (status in WARRANTY_STATUS_LABEL) return WARRANTY_STATUS_LABEL[status as WarrantyStatus];
+  return status === 'ready' ? 'Lista para entregar' : status;
+}
+
+/** Orden del ciclo (la barra de pasos). El proveedor es opcional. */
+export const WARRANTY_STATUS_ORDER: WarrantyStatus[] = ['received', 'at_supplier', 'closed'];
 
 /**
- * A donde se puede pasar desde cada estado. Se puede saltar el proveedor (se
- * resolvio en la tienda) y devolver un paso; reabrir una cerrada es de admins.
+ * A donde se puede pasar desde cada estado. No siempre se envia al proveedor
+ * (se resuelve en la tienda); del proveedor puede volver sin resolver; reabrir
+ * una cerrada es de admins.
  */
 export const WARRANTY_TRANSITIONS: Record<WarrantyStatus, WarrantyStatus[]> = {
-  received: ['at_supplier', 'ready', 'closed'],
-  at_supplier: ['ready', 'closed', 'received'],
-  ready: ['closed', 'at_supplier'],
+  received: ['closed', 'at_supplier'],
+  at_supplier: ['closed', 'received'],
   closed: ['received'],
 };
 
-export const warrantyResolutionSchema = z.enum(['repaired', 'replaced', 'refunded', 'denied']);
-export type WarrantyResolution = z.infer<typeof warrantyResolutionSchema>;
+/** Motivos de cierre que trae la plataforma (el equipo agrega los suyos). */
+export const warrantyBuiltinResolutionSchema = z.enum([
+  'repaired',
+  'replaced',
+  'refunded',
+  'denied',
+]);
+export type WarrantyBuiltinResolution = z.infer<typeof warrantyBuiltinResolutionSchema>;
 
-export const WARRANTY_RESOLUTION_LABEL: Record<WarrantyResolution, string> = {
+export const WARRANTY_RESOLUTION_LABEL: Record<WarrantyBuiltinResolution, string> = {
   repaired: 'Reparada',
   replaced: 'Cambio de equipo',
   refunded: 'Devolución de dinero',
   denied: 'No procede',
 };
+
+/**
+ * Motivo de cierre guardado: la CLAVE de uno fijo ('repaired'...) o el TEXTO de
+ * uno que agrego el equipo ("Nota crédito"). Asi borrar un motivo agregado no
+ * deja garantias viejas sin nombre.
+ */
+export const warrantyResolutionSchema = z.string().trim().min(2).max(60);
+export type WarrantyResolution = string;
+
+/** Nombre visible del motivo de cierre (los agregados ya son su propio nombre). */
+export function warrantyResolutionLabel(value: string | null | undefined): string | null {
+  if (!value) return null;
+  return value in WARRANTY_RESOLUTION_LABEL
+    ? WARRANTY_RESOLUTION_LABEL[value as WarrantyBuiltinResolution]
+    : value;
+}
+
+/** Un motivo para elegir al cerrar. `id` null = de los fijos (no se puede quitar). */
+export const warrantyResolutionOptionSchema = z.object({
+  value: z.string(),
+  label: z.string(),
+  id: z.string().nullable(),
+});
+export type WarrantyResolutionOption = z.infer<typeof warrantyResolutionOptionSchema>;
+
+export const createWarrantyResolutionSchema = z.object({
+  label: z.string().trim().min(2, 'Escribe el motivo').max(60, 'Máximo 60 caracteres'),
+});
+export type CreateWarrantyResolutionInput = z.infer<typeof createWarrantyResolutionSchema>;
 
 export const warrantyDeviceTypeSchema = z.enum([
   'celular',
@@ -143,9 +182,8 @@ export type UpdateWarrantyInput = z.input<typeof updateWarrantySchema>;
 /**
  * Cambio de estado. Lo que pide cada destino lo valida el API:
  * - at_supplier: proveedor (y fecha de entrega, por defecto hoy).
- * - ready: como se resolvio.
- * - closed: como se resolvio + nota de cierre.
- * - received (devolver o reabrir): el motivo en la nota.
+ * - closed: motivo de cierre + nota de cierre.
+ * - received (volvio del proveedor sin resolver, o reabrir): el motivo en la nota.
  */
 export const warrantyStatusChangeSchema = z.object({
   to: warrantyStatusSchema,
@@ -160,7 +198,8 @@ export const warrantySummarySchema = z.object({
   id: z.string(),
   number: z.number().int(),
   status: warrantyStatusSchema,
-  resolution: warrantyResolutionSchema.nullable(),
+  /** Motivo de cierre (ver warrantyResolutionLabel). */
+  resolution: z.string().nullable(),
   receivedAt: z.string(),
   store: z.string(),
   customerName: z.string(),
@@ -185,8 +224,9 @@ export type WarrantySummary = z.infer<typeof warrantySummarySchema>;
 export const warrantyEventSchema = z.object({
   id: z.string(),
   type: z.enum(['created', 'status', 'updated']),
-  fromStatus: warrantyStatusSchema.nullable(),
-  toStatus: warrantyStatusSchema.nullable(),
+  /** Texto y no enum: la actividad vieja puede traer estados retirados ('ready'). */
+  fromStatus: z.string().nullable(),
+  toStatus: z.string().nullable(),
   note: z.string().nullable(),
   /** En 'updated': los campos que cambiaron ({ campo: [antes, ahora] }). */
   data: z.record(z.unknown()).nullable(),
@@ -230,14 +270,7 @@ export const createWarrantyMessageSchema = z.object({
 export type CreateWarrantyMessageInput = z.infer<typeof createWarrantyMessageSchema>;
 
 /** Filtro de la lista: 'open' = todo lo que no esta cerrado (la vista de trabajo). */
-export const warrantyListFilterSchema = z.enum([
-  'open',
-  'received',
-  'at_supplier',
-  'ready',
-  'closed',
-  'all',
-]);
+export const warrantyListFilterSchema = z.enum(['open', 'received', 'at_supplier', 'closed', 'all']);
 export type WarrantyListFilter = z.infer<typeof warrantyListFilterSchema>;
 
 export const listWarrantiesQuerySchema = z.object({
@@ -258,7 +291,6 @@ export const warrantyListResponseSchema = z.object({
   counts: z.object({
     received: z.number().int(),
     at_supplier: z.number().int(),
-    ready: z.number().int(),
     closed: z.number().int(),
   }),
 });
@@ -272,3 +304,71 @@ export const warrantySuggestionsSchema = z.object({
   cities: z.array(z.string()),
 });
 export type WarrantySuggestions = z.infer<typeof warrantySuggestionsSchema>;
+
+/**
+ * Lo que sale de Alegra para los seleccionables: los PROVEEDORES de las
+ * empresas conectadas y una tienda por empresa ("SMART PASTO"...).
+ */
+export const warrantyAlegraCatalogSchema = z.object({
+  suppliers: z.array(z.string()),
+  stores: z.array(z.string()),
+  /** Cuando se trajeron los proveedores (null = todavia no se han traido). */
+  refreshedAt: z.string().nullable(),
+});
+export type WarrantyAlegraCatalog = z.infer<typeof warrantyAlegraCatalogSchema>;
+
+// === Buscar al cliente por su documento (al radicar) ===
+
+/** Datos del cliente encontrados por su cedula/NIT. */
+export const warrantyCustomerSchema = z.object({
+  found: z.boolean(),
+  /** 'alegra' = contacto de una empresa de Alegra; 'warranty' = garantia anterior. */
+  source: z.enum(['alegra', 'warranty']).nullable(),
+  /** Empresa de Alegra que lo tenia. */
+  company: z.string().nullable(),
+  name: z.string().nullable(),
+  phone: z.string().nullable(),
+  email: z.string().nullable(),
+  city: z.string().nullable(),
+});
+export type WarrantyCustomer = z.infer<typeof warrantyCustomerSchema>;
+
+/** Un producto de una factura de venta del cliente, listo para llenar la garantia. */
+export const warrantyInvoiceItemSchema = z.object({
+  key: z.string(),
+  name: z.string(),
+  quantity: z.number(),
+  /** IMEI validos de la linea (dos si el equipo es doble SIM). */
+  imeis: z.array(z.string()),
+  /** IMEI o serial para la garantia (el primero que se reconozca). */
+  serial: z.string().nullable(),
+  brand: z.string().nullable(),
+  model: z.string(),
+  deviceType: warrantyDeviceTypeSchema,
+  /** A quien se le COMPRO ese IMEI (indice de facturas de compra de Alegra). */
+  supplier: z.string().nullable(),
+  supplierBillDate: z.string().nullable(),
+});
+export type WarrantyInvoiceItem = z.infer<typeof warrantyInvoiceItemSchema>;
+
+export const warrantyInvoiceSchema = z.object({
+  id: z.string(),
+  number: z.string(),
+  /** AAAA-MM-DD */
+  date: z.string(),
+  company: z.string(),
+  /** Tienda que se sugiere para la garantia (la de la empresa que facturo). */
+  store: z.string(),
+  total: z.number().nullable(),
+  items: z.array(warrantyInvoiceItemSchema),
+});
+export type WarrantyInvoice = z.infer<typeof warrantyInvoiceSchema>;
+
+export const warrantyCustomerInvoicesSchema = z.object({
+  customer: warrantyCustomerSchema,
+  /** Las facturas del cliente en TODAS las empresas, la mas reciente primero. */
+  invoices: z.array(warrantyInvoiceSchema),
+  /** Empresas que no respondieron: la lista puede estar incompleta. */
+  failedCompanies: z.array(z.string()),
+});
+export type WarrantyCustomerInvoices = z.infer<typeof warrantyCustomerInvoicesSchema>;

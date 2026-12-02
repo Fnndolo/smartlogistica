@@ -10,15 +10,19 @@ import {
   WARRANTY_RESOLUTION_LABEL,
   WARRANTY_STATUS_LABEL,
   WARRANTY_TRANSITIONS,
+  warrantyBuiltinResolutionSchema,
   warrantyFileTagSchema,
+  warrantyResolutionLabel,
+  warrantyStatusSchema,
   type ListWarrantiesQuery,
+  type WarrantyBuiltinResolution,
   type WarrantyDetail,
   type WarrantyEvent as WarrantyEventDto,
   type WarrantyFileTag,
   type WarrantyInput,
   type WarrantyListResponse,
   type WarrantyMessage as WarrantyMessageDto,
-  type WarrantyResolution,
+  type WarrantyResolutionOption,
   type WarrantyStatus,
   type WarrantySuggestions,
   type WarrantySummary,
@@ -192,7 +196,6 @@ export class WarrantiesService {
     const counts: Record<WarrantyStatus, number> = {
       received: 0,
       at_supplier: 0,
-      ready: 0,
       closed: 0,
     };
     for (const g of grouped) {
@@ -387,8 +390,8 @@ export class WarrantiesService {
 
   /**
    * Mueve la garantia en su ciclo. Cada destino pide lo suyo: el proveedor al
-   * enviarla, como se resolvio al tenerla lista o cerrarla, y el motivo al
-   * devolverla un paso o reabrirla.
+   * enviarla, el motivo y la nota al cerrarla, y el por que al volver del
+   * proveedor sin resolver o al reabrirla.
    */
   async changeStatus(
     id: string,
@@ -396,7 +399,7 @@ export class WarrantiesService {
       to: WarrantyStatus;
       supplier: string | null;
       supplierSentAt: string | null;
-      resolution: WarrantyResolution | null;
+      resolution: string | null;
       note: string | null;
     },
     auth: AuthContext,
@@ -404,7 +407,11 @@ export class WarrantiesService {
     const { prisma } = getTenantContext();
     const current = await prisma.warranty.findUnique({ where: { id } });
     if (!current) throw new NotFoundException('Garantía no encontrada');
-    const from = current.status as WarrantyStatus;
+    const parsedFrom = warrantyStatusSchema.safeParse(current.status);
+    if (!parsedFrom.success) {
+      throw new BadRequestException('Esta garantía tiene un estado que ya no existe.');
+    }
+    const from = parsedFrom.data;
     const to = input.to;
 
     if (from === to)
@@ -422,31 +429,24 @@ export class WarrantiesService {
 
     const data: Prisma.WarrantyUpdateInput = { status: to };
     let message: string;
-    const resolution = input.resolution ?? (current.resolution as WarrantyResolution | null);
 
     if (to === 'at_supplier') {
       const supplier = (input.supplier ?? current.supplier ?? '').trim().toUpperCase();
-      if (!supplier) throw new BadRequestException('Escribe a qué proveedor se envía.');
+      if (!supplier) throw new BadRequestException('Elige a qué proveedor se envía.');
       const sentAt = input.supplierSentAt ?? todayBogota();
       data.supplier = supplier;
       data.supplierSentAt = dateOnlyToDb(sentAt);
       message = `Enviada al proveedor ${supplier} (${shortDate(sentAt)}).`;
-    } else if (to === 'ready') {
-      if (!resolution) throw new BadRequestException('Elige cómo se resolvió la garantía.');
-      data.resolution = resolution;
-      message = `Lista para entregar al cliente · ${WARRANTY_RESOLUTION_LABEL[resolution]}.`;
     } else if (to === 'closed') {
-      if (!resolution) throw new BadRequestException('Elige cómo se resolvió la garantía.');
+      if (!input.resolution) throw new BadRequestException('Elige el motivo de cierre.');
       if (!input.note) throw new BadRequestException('Escribe la nota de cierre.');
+      const resolution = await this.resolveResolution(input.resolution);
       data.resolution = resolution;
       data.closureNote = input.note;
       data.closedAt = new Date();
-      message =
-        resolution === 'denied'
-          ? `Cerrada · No procede.`
-          : `Cerrada · ${WARRANTY_RESOLUTION_LABEL[resolution]}.`;
+      message = `Cerrada · ${warrantyResolutionLabel(resolution)}.`;
     } else {
-      // Devolver a Recibida (o reabrir): el motivo es obligatorio.
+      // Volvio del proveedor sin resolver (o se reabre): el por que es obligatorio.
       if (!input.note) throw new BadRequestException('Escribe el motivo del cambio.');
       if (from === 'closed') {
         data.closedAt = null;
@@ -456,7 +456,7 @@ export class WarrantiesService {
       message =
         from === 'closed'
           ? `Reabierta por ${displayName(auth)}.`
-          : `Devuelta a «${WARRANTY_STATUS_LABEL.received}».`;
+          : `Regresó del proveedor sin resolver.`;
     }
 
     await prisma.warranty.update({ where: { id }, data });
@@ -478,6 +478,95 @@ export class WarrantiesService {
     await this.systemMessage(id, auth, input.note ? `${message}\n${input.note}` : message);
     await this.announce(id);
     return this.detail(id);
+  }
+
+  // === Motivos de cierre ===
+
+  /** Los fijos primero (en su orden) y despues los que agrego el equipo. */
+  async listResolutions(): Promise<WarrantyResolutionOption[]> {
+    const { prisma } = getTenantContext();
+    const custom = await prisma.warrantyResolutionOption.findMany({
+      orderBy: { createdAt: 'asc' },
+    });
+    return [
+      ...warrantyBuiltinResolutionSchema.options.map((value) => ({
+        value,
+        label: WARRANTY_RESOLUTION_LABEL[value],
+        id: null,
+      })),
+      ...custom.map((c) => ({ value: c.label, label: c.label, id: c.id })),
+    ];
+  }
+
+  /**
+   * Agrega un motivo de cierre para todos. Si ya existe (sin importar
+   * mayusculas o tildes de mas), devuelve ese en vez de repetirlo.
+   */
+  async addResolution(labelRaw: string, auth: AuthContext): Promise<WarrantyResolutionOption> {
+    const { prisma } = getTenantContext();
+    const label = labelRaw.replace(/\s+/g, ' ').trim();
+    const builtin = this.builtinFor(label);
+    if (builtin) return { value: builtin, label: WARRANTY_RESOLUTION_LABEL[builtin], id: null };
+
+    const existing = await prisma.warrantyResolutionOption.findFirst({
+      where: { label: { equals: label, mode: 'insensitive' } },
+    });
+    if (existing) return { value: existing.label, label: existing.label, id: existing.id };
+    try {
+      const created = await prisma.warrantyResolutionOption.create({
+        data: { label, createdById: auth.userId, createdByName: displayName(auth) },
+      });
+      return { value: created.label, label: created.label, id: created.id };
+    } catch (err) {
+      // Dos personas agregaron el mismo a la vez: gana el primero.
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+        const row = await prisma.warrantyResolutionOption.findFirst({ where: { label } });
+        if (row) return { value: row.label, label: row.label, id: row.id };
+      }
+      throw err;
+    }
+  }
+
+  /** Quita un motivo agregado (las garantias ya cerradas conservan su texto). */
+  async removeResolution(optionId: string, auth: AuthContext): Promise<void> {
+    if (!isAdmin(auth)) {
+      throw new ForbiddenException('Solo un administrador puede quitar motivos de cierre.');
+    }
+    const { prisma } = getTenantContext();
+    await prisma.warrantyResolutionOption.deleteMany({ where: { id: optionId } });
+  }
+
+  /** El motivo a guardar: la clave de uno fijo o el texto exacto de uno agregado. */
+  private async resolveResolution(value: string): Promise<string> {
+    const v = value.replace(/\s+/g, ' ').trim();
+    const builtin = this.builtinFor(v);
+    if (builtin) return builtin;
+    const { prisma } = getTenantContext();
+    const option = await prisma.warrantyResolutionOption.findFirst({
+      where: { label: { equals: v, mode: 'insensitive' } },
+    });
+    if (!option) {
+      throw new BadRequestException(`El motivo «${v}» no existe: agrégalo primero.`);
+    }
+    return option.label;
+  }
+
+  /** Clave de un motivo fijo a partir de su clave o de su nombre ("Reparada"). */
+  private builtinFor(value: string): WarrantyBuiltinResolution | null {
+    const parsed = warrantyBuiltinResolutionSchema.safeParse(value);
+    if (parsed.success) return parsed.data;
+    const fold = (s: string) =>
+      s
+        .normalize('NFD')
+        .replace(/[̀-ͯ]/g, '')
+        .toLowerCase()
+        .trim();
+    const target = fold(value);
+    return (
+      warrantyBuiltinResolutionSchema.options.find(
+        (k) => fold(WARRANTY_RESOLUTION_LABEL[k]) === target,
+      ) ?? null
+    );
   }
 
   // === Conversacion ===
@@ -600,7 +689,7 @@ export class WarrantiesService {
       id: r.id,
       number: r.number,
       status: r.status as WarrantyStatus,
-      resolution: (r.resolution as WarrantyResolution | null) ?? null,
+      resolution: r.resolution ?? null,
       receivedAt: dateOnlyFromDb(r.receivedAt) ?? '',
       store: r.store,
       customerName: r.customerName,
@@ -638,8 +727,8 @@ export class WarrantiesService {
         (e): WarrantyEventDto => ({
           id: e.id,
           type: e.type as WarrantyEventDto['type'],
-          fromStatus: (e.fromStatus as WarrantyStatus | null) ?? null,
-          toStatus: (e.toStatus as WarrantyStatus | null) ?? null,
+          fromStatus: e.fromStatus ?? null,
+          toStatus: e.toStatus ?? null,
           note: e.note,
           data: (e.data as Record<string, unknown> | null) ?? null,
           actorName: e.actorName,

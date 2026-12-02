@@ -550,6 +550,17 @@ CREATE TABLE "WarrantyMessage" (
 );
 
 -- CreateTable
+CREATE TABLE "WarrantyResolutionOption" (
+    "id" TEXT NOT NULL,
+    "label" TEXT NOT NULL,
+    "createdById" TEXT NOT NULL,
+    "createdByName" TEXT NOT NULL,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    CONSTRAINT "WarrantyResolutionOption_pkey" PRIMARY KEY ("id")
+);
+
+-- CreateTable
 CREATE TABLE "WarrantyEvent" (
     "id" TEXT NOT NULL,
     "warrantyId" TEXT NOT NULL,
@@ -720,6 +731,9 @@ CREATE INDEX "Warranty_customerDocument_idx" ON "Warranty"("customerDocument");
 
 -- CreateIndex
 CREATE INDEX "WarrantyMessage_warrantyId_createdAt_idx" ON "WarrantyMessage"("warrantyId", "createdAt");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "WarrantyResolutionOption_label_key" ON "WarrantyResolutionOption"("label");
 
 -- CreateIndex
 CREATE INDEX "WarrantyEvent_warrantyId_createdAt_idx" ON "WarrantyEvent"("warrantyId", "createdAt");
