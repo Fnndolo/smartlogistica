@@ -88,10 +88,19 @@ const base = (over: Partial<State> = {}): State => ({
 });
 
 describe('espejo de Alegra: una pasada por empresa', () => {
-  it('de dia: solo lo nuevo, una pagina, sin tocar el historial', async () => {
-    const { calls, indexed, run } = setup(1000);
+  it('de dia: no le pide NADA a Alegra, aunque haya compras nuevas o historial', async () => {
+    const { calls, run } = setup(1000);
     const st = base({ maxBillId: 990, backfillStart: 300 });
     await run(st, false, DAY);
+    expect(calls).toEqual([]);
+    expect(st.maxBillId).toBe(990);
+    expect(st.backfillStart).toBe(300);
+  });
+
+  it('de noche con el historial completo: solo lo nuevo, hasta topar con lo visto', async () => {
+    const { calls, indexed, run } = setup(1000);
+    const st = base({ maxBillId: 990, backfillStart: 990, backfillDone: true });
+    await run(st, true, NIGHT);
     expect(calls).toEqual([0]);
     expect(indexed).toEqual([
       '1000',
@@ -106,19 +115,7 @@ describe('espejo de Alegra: una pasada por empresa', () => {
       '991',
     ]);
     expect(st.maxBillId).toBe(1000);
-    expect(st.backfillStart).toBe(300);
-    expect(st.lastForwardAt).toBe(DAY.toISOString());
-  });
-
-  it('de dia y leido hace 10 min: no le pide nada a Alegra', async () => {
-    const { calls, run } = setup(1000);
-    const st = base({
-      maxBillId: 990,
-      backfillStart: 300,
-      lastForwardAt: new Date(DAY.getTime() - 10 * 60_000).toISOString(),
-    });
-    await run(st, false, DAY);
-    expect(calls).toEqual([]);
+    expect(st.lastForwardAt).toBe(NIGHT.toISOString());
   });
 
   it('de noche: lo nuevo y 5 paginas de historial, con el desplazamiento al dia', async () => {
@@ -162,7 +159,7 @@ describe('espejo de Alegra: una pasada por empresa', () => {
   it('estuvo apagado (lo nuevo no cabe en 5 paginas): el historial vuelve a empezar', async () => {
     const { calls, run } = setup(2000);
     const st = base({ maxBillId: 1000, backfillStart: 600, backfillDone: true });
-    await run(st, false, DAY);
+    await run(st, true, NIGHT);
     expect(calls).toEqual([0, 30, 60, 90, 120]);
     expect(st.maxBillId).toBe(2000);
     expect(st.backfillStart).toBe(0);

@@ -24,8 +24,10 @@ const PROVIDERS_TTL_MS = 12 * 3_600_000;
  * Alegra. Medido el 2026-12-02: cada pagina de compras es una consulta pesada
  * (5-12 s) y, pidiendolas seguidas, Alegra empezo a responder 429 a esa
  * empresa durante la pasada (con el cupo de 150/min lejos de agotarse). Por
- * eso: el historial solo de noche, pausa entre peticiones, se para si a la
- * empresa le queda poco cupo y, ante un 429 o una espera agotada, descansa.
+ * eso: DE DIA NO SE LE PIDE NADA (solo arrancar una empresa nueva); todo va de
+ * noche, una peticion a la vez y con pausa; se para si a la empresa le queda
+ * poco cupo y, ante un 429 o una espera agotada, descansa. Para garantias
+ * basta: el reclamo llega dias despues de la compra.
  */
 
 /** Lo nuevo de cada pasada (y ponerse al dia si estuvo apagado): hasta 5 paginas. */
@@ -39,8 +41,6 @@ const PAGE_GAP_MS = 2_500;
 const RATE_FLOOR = 75;
 /** Tras un 429, un 5xx o una espera agotada, esa empresa descansa media hora. */
 const COOLDOWN_MS = 30 * 60_000;
-/** De dia solo lo nuevo, y como mucho cada media hora por empresa. */
-const DAY_FORWARD_EVERY_MS = 30 * 60_000;
 /** Noche en Colombia ("desde-hasta", hora local UTC-5). ALEGRA_MIRROR_NIGHT la cambia. */
 const DEFAULT_NIGHT = '21-6';
 
@@ -202,9 +202,9 @@ export class AlegraMirrorService {
   }
 
   /**
-   * Una empresa en una pasada. De dia: solo lo nuevo, cada media hora. De
-   * noche: lo nuevo y un tramo del historial. Siempre una peticion a la vez,
-   * con pausa entre ellas, y se para si a la empresa le queda poco cupo.
+   * Una empresa en una pasada, DE NOCHE: lo nuevo y un tramo del historial. De
+   * dia nada, salvo arrancar una empresa nueva (una pagina). Siempre una
+   * peticion a la vez, con pausa, y se para si a la empresa le queda poco cupo.
    */
   private async syncAccount(
     account: AlegraAccount,
@@ -213,13 +213,10 @@ export class AlegraMirrorService {
     night: boolean,
     now: Date,
   ): Promise<{ bills: number; imeis: number }> {
-    const forwardDue =
-      night ||
-      !st.lastForwardAt ||
-      now.getTime() - Date.parse(st.lastForwardAt) >= DAY_FORWARD_EVERY_MS;
     const bootstrap = st.maxBillId === null;
+    const forwardDue = night && !bootstrap;
     const backfillDue = !st.backfillDone && (night || bootstrap);
-    if (!(forwardDue && !bootstrap) && !backfillDue) return { bills: 0, imeis: 0 };
+    if (!forwardDue && !backfillDue) return { bills: 0, imeis: 0 };
 
     const http = await this.accounts.http(account);
     let bills = 0;
@@ -237,7 +234,7 @@ export class AlegraMirrorService {
 
     // 1. LO NUEVO: paginas por id desc hasta topar con lo ya visto. Si se corta
     // antes (poco cupo), maxBillId no se mueve y la proxima pasada repite.
-    if (forwardDue && !bootstrap) {
+    if (forwardDue) {
       const seen = st.maxBillId!;
       let newest = seen;
       let reached = false;
