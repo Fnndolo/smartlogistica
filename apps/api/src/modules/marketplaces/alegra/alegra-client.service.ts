@@ -17,6 +17,17 @@ import {
  */
 export const ALEGRA_MAX_LIMIT = 30;
 
+/**
+ * Cupo que le queda a la empresa en el minuto (Alegra: 150 peticiones/min por
+ * empresa, cabecera x-rate-limit-remaining). null si no vino.
+ */
+export function rateRemaining(headers: unknown): number | null {
+  const raw = (headers as Record<string, unknown> | undefined)?.['x-rate-limit-remaining'];
+  if (raw === undefined || raw === null || raw === '') return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
 export interface AlegraCredentialsRaw {
   email: string;
   token: string;
@@ -132,12 +143,15 @@ export class AlegraClient {
     http: AxiosInstance,
     start: number,
     timeoutMs?: number,
-  ): Promise<AlegraBillDetail[]> {
+  ): Promise<{ bills: AlegraBillDetail[]; rateRemaining: number | null }> {
     const res = await http.get('/bills', {
       params: { start, limit: ALEGRA_MAX_LIMIT, order_field: 'id', order_direction: 'DESC' },
       ...(timeoutMs ? { timeout: timeoutMs } : {}),
     });
-    return Array.isArray(res.data) ? res.data : (res.data?.data ?? []);
+    return {
+      bills: Array.isArray(res.data) ? res.data : (res.data?.data ?? []),
+      rateRemaining: rateRemaining(res.headers),
+    };
   }
 
   /** Proveedores de la empresa (contactos tipo provider), todas las paginas. */

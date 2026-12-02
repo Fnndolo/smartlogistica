@@ -54,7 +54,11 @@ export function InvoicePicker({
   onClose,
 }: {
   document: string;
-  onPick: (data: WarrantyCustomerInvoices, invoice: WarrantyInvoice, item: WarrantyInvoiceItem) => void;
+  onPick: (
+    data: WarrantyCustomerInvoices,
+    invoice: WarrantyInvoice,
+    item: WarrantyInvoiceItem,
+  ) => void;
   onClose: () => void;
 }) {
   const { data, error, isLoading, isFetching, refetch } = useQuery({
@@ -153,7 +157,9 @@ export function InvoicePicker({
               {invoices.map((inv) => (
                 <section key={inv.id} className="space-y-2">
                   <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-[12px]">
-                    <span className="font-mono font-semibold text-accent-ink">Factura {inv.number}</span>
+                    <span className="font-mono font-semibold text-accent-ink">
+                      Factura {inv.number}
+                    </span>
                     <span className="text-muted-foreground">· {formatDay(inv.date)}</span>
                     <span className="text-muted-foreground">· {titleCaseName(inv.store)}</span>
                     {inv.total !== null ? (
@@ -221,13 +227,23 @@ export function InvoicePicker({
 
         <div className="flex items-center justify-between gap-3 border-t border-border px-4 py-3 md:px-5">
           <p className="min-w-0 text-[11.5px] text-muted-foreground">
-            {data && data.failedCompanies.length > 0 ? (
-              <span className="inline-flex items-start gap-1.5 text-amber-700 dark:text-amber-400">
-                <AlertTriangle className="mt-px h-3.5 w-3.5 shrink-0" />
-                No respondió: {data.failedCompanies.map(titleCaseName).join(', ')}.
-              </span>
-            ) : isFetching && !isLoading ? (
+            {isFetching && !isLoading ? (
               'Actualizando…'
+            ) : data && data.failedCompanies.length > 0 ? (
+              <span className="inline-flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-amber-700 dark:text-amber-400">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  Alegra no respondió en {data.failedCompanies.map(titleCaseName).join(', ')}.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void refetch()}
+                  className="inline-flex items-center gap-1 font-medium underline-offset-2 hover:underline"
+                >
+                  <RotateCw className="h-3 w-3" />
+                  Reintentar
+                </button>
+              </span>
             ) : (
               ''
             )}
