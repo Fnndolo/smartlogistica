@@ -1,7 +1,8 @@
 /**
  * Migracion aditiva: GARANTIAS (reemplazan la hoja de calculo "GARANTIAS").
- * Tablas "Warranty", "WarrantyMessage" (conversacion + archivos) y
- * "WarrantyEvent" (linea de tiempo). Idempotente: se puede correr varias veces.
+ * Tablas "Warranty", "WarrantyMessage" (conversacion + archivos),
+ * "WarrantyEvent" (linea de tiempo) y "WarrantyResolutionOption" (motivos de
+ * cierre agregados por el equipo). Idempotente: se puede correr varias veces.
  *
  * Correr desde apps/api:  node --env-file=.env.local scripts/migrate-warranties.mjs
  * En un servicio de Railway (sin .env.local): node scripts/migrate-warranties.mjs
@@ -124,9 +125,28 @@ BEGIN
       FOREIGN KEY ("warrantyId") REFERENCES "Warranty"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
 END $$;
+
+-- Motivos de cierre que agrega el equipo (ademas de los fijos).
+CREATE TABLE IF NOT EXISTS "WarrantyResolutionOption" (
+  "id" TEXT NOT NULL,
+  "label" TEXT NOT NULL,
+  "createdById" TEXT NOT NULL,
+  "createdByName" TEXT NOT NULL,
+  "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT "WarrantyResolutionOption_pkey" PRIMARY KEY ("id")
+);
+CREATE UNIQUE INDEX IF NOT EXISTS "WarrantyResolutionOption_label_key" ON "WarrantyResolutionOption"("label");
+
+-- "Lista para entregar" se retiro (repetia lo de cerrar): las que quedaron ahi
+-- ya tenian su motivo, asi que pasan a cerradas.
+UPDATE "Warranty"
+   SET "status" = 'closed',
+       "closedAt" = COALESCE("closedAt", "updatedAt"),
+       "closureNote" = COALESCE("closureNote", 'Cerrada al retirar el estado "Lista para entregar".')
+ WHERE "status" = 'ready';
 `;
 
-const TABLES = ['Warranty', 'WarrantyMessage', 'WarrantyEvent'];
+const TABLES = ['Warranty', 'WarrantyMessage', 'WarrantyEvent', 'WarrantyResolutionOption'];
 
 async function main() {
   const controlUrl = strip(process.env.CONTROL_PLANE_DATABASE_URL);

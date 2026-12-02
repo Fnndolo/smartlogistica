@@ -1,36 +1,33 @@
 'use client';
 
-import { Check, Clock, PackageCheck, Truck, Wrench } from 'lucide-react';
+import { Check, Clock, ShieldCheck, Truck } from 'lucide-react';
 import {
-  WARRANTY_RESOLUTION_LABEL,
   WARRANTY_STATUS_LABEL,
   WARRANTY_STATUS_ORDER,
+  warrantyResolutionLabel,
   type WarrantyEvent,
-  type WarrantyResolution,
   type WarrantyStatus,
 } from '@smartlogistica/shared';
 
 import { Badge } from '@/components/ui/badge';
 import { cn } from '@/lib/utils';
 
-/** Color de cada estado: azul recien llega, ambar afuera, verde listo, gris cerrado. */
-const STATUS_VARIANT: Record<WarrantyStatus, 'info' | 'warning' | 'success' | 'secondary'> = {
+/** Color de cada estado: azul recien llega, ambar afuera, gris cerrado. */
+const STATUS_VARIANT: Record<WarrantyStatus, 'info' | 'warning' | 'secondary'> = {
   received: 'info',
   at_supplier: 'warning',
-  ready: 'success',
   closed: 'secondary',
 };
 
 export const STATUS_ICON: Record<WarrantyStatus, typeof Clock> = {
   received: Clock,
   at_supplier: Truck,
-  ready: PackageCheck,
-  closed: Wrench,
+  closed: ShieldCheck,
 };
 
 /**
- * Estado de la garantia. Cerrada dice COMO termino (reparada, cambio...): "No
- * procede" va en rojo porque el cliente se va sin solucion.
+ * Estado de la garantia. Cerrada dice su MOTIVO (reparada, cambio, uno
+ * agregado...): "No procede" va en rojo porque el cliente se va sin solucion.
  */
 export function WarrantyStatusBadge({
   status,
@@ -38,20 +35,20 @@ export function WarrantyStatusBadge({
   className,
 }: {
   status: WarrantyStatus;
-  resolution?: WarrantyResolution | null;
+  resolution?: string | null;
   className?: string;
 }) {
   if (status === 'closed') {
     const denied = resolution === 'denied';
     return (
       <Badge dot variant={denied ? 'destructive' : 'secondary'} className={className}>
-        {resolution ? WARRANTY_RESOLUTION_LABEL[resolution] : 'Cerrada'}
+        {warrantyResolutionLabel(resolution) ?? 'Cerrada'}
       </Badge>
     );
   }
   return (
-    <Badge dot variant={STATUS_VARIANT[status]} className={className}>
-      {WARRANTY_STATUS_LABEL[status]}
+    <Badge dot variant={STATUS_VARIANT[status] ?? 'secondary'} className={className}>
+      {WARRANTY_STATUS_LABEL[status] ?? status}
     </Badge>
   );
 }
@@ -126,8 +123,8 @@ export function radicado(n: number): string {
 }
 
 /** Cuando ENTRO por ultima vez a cada estado (para la barra de pasos). */
-export function statusDates(events: WarrantyEvent[]): Partial<Record<WarrantyStatus, string>> {
-  const out: Partial<Record<WarrantyStatus, string>> = {};
+export function statusDates(events: WarrantyEvent[]): Partial<Record<string, string>> {
+  const out: Partial<Record<string, string>> = {};
   for (const e of events) {
     if (e.toStatus) out[e.toStatus] = e.createdAt;
   }
@@ -135,8 +132,8 @@ export function statusDates(events: WarrantyEvent[]): Partial<Record<WarrantySta
 }
 
 /**
- * Barra de pasos del ciclo (Recibida -> En proveedor -> Lista -> Cerrada). Si
- * se salto el proveedor (se resolvio en la tienda), ese paso queda punteado.
+ * Barra de pasos del ciclo (Recibida -> En proveedor -> Cerrada). El proveedor
+ * es opcional: si se cerro sin pasar por el, ese paso queda punteado.
  */
 export function WarrantyStepper({
   status,
@@ -187,14 +184,16 @@ export function WarrantyStepper({
                 current ? 'text-foreground' : 'text-muted-foreground',
               )}
             >
-              {s === 'ready' ? 'Lista' : WARRANTY_STATUS_LABEL[s]}
+              {WARRANTY_STATUS_LABEL[s]}
             </span>
             <span className="mt-0.5 h-3.5 font-mono text-[10px] text-muted-foreground/80">
               {skipped
-                ? 'se saltó'
+                ? 'no aplicó'
                 : dates[s] && (done || current)
                   ? formatMoment(dates[s]!).split(',')[0]
-                  : ''}
+                  : s === 'at_supplier' && !done && !current
+                    ? 'si hace falta'
+                    : ''}
             </span>
           </li>
         );

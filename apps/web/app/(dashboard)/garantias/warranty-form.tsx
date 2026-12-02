@@ -1,9 +1,19 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useMutation, useQuery } from '@tanstack/react-query';
-import { FileText, ImagePlus, Loader2, ShieldPlus, Video, X } from 'lucide-react';
+import {
+  CheckCircle2,
+  FileText,
+  ImagePlus,
+  Loader2,
+  ReceiptText,
+  ShieldPlus,
+  UserRound,
+  Video,
+  X,
+} from 'lucide-react';
 import { toast } from 'sonner';
 import {
   WARRANTY_ACCESSORY_LABEL,
@@ -12,9 +22,14 @@ import {
   warrantyDeviceTypeSchema,
   type MemberSummary,
   type WarrantyAccessory,
+  type WarrantyAlegraCatalog,
+  type WarrantyCustomer,
+  type WarrantyCustomerInvoices,
   type WarrantyDetail,
   type WarrantyDeviceType,
   type WarrantyFileTag,
+  type WarrantyInvoice,
+  type WarrantyInvoiceItem,
   type WarrantyMessage,
   type WarrantySuggestions,
 } from '@smartlogistica/shared';
@@ -26,9 +41,11 @@ import { Label } from '@/components/ui/label';
 import { ApiError, api } from '@/lib/api-client';
 import { cn } from '@/lib/utils';
 
+import { InvoicePicker } from './invoice-picker';
+import { SelectCombo, type ComboGroup } from './select-combo';
 import { radicado, todayIso } from './warranty-ui';
 
-/** Tiendas y marcas de la hoja: se sugieren aunque todavia no haya garantias. */
+/** Tiendas y marcas de la hoja: se ofrecen aunque todavia no haya garantias. */
 const DEFAULT_STORES = ['SMART MEDELLIN', 'SMART PASTO', 'SMART PEREIRA', 'SMART ARMENIA'];
 const DEFAULT_BRANDS = [
   'APPLE',
@@ -44,8 +61,12 @@ const DEFAULT_BRANDS = [
   'ZTE',
 ];
 
+/** Tope por archivo (el mismo del API). */
+export const WARRANTY_FILE_MAX_MB = 150;
+
 const DEVICE_TYPES = warrantyDeviceTypeSchema.options;
 const ACCESSORIES = warrantyAccessorySchema.options;
+const upper = (v: string) => v.trim().toUpperCase();
 
 interface FormState {
   receivedAt: string;
@@ -68,6 +89,10 @@ interface FormState {
   assigneeId: string;
   supplier: string;
 }
+type FieldKey = keyof FormState;
+
+/** Lo que se llena solo con los datos del cliente. */
+const CUSTOMER_FIELDS = ['customerName', 'customerPhone', 'customerEmail', 'city'] as const;
 
 function emptyForm(meId: string): FormState {
   return {
@@ -117,6 +142,53 @@ function fromDetail(d: WarrantyDetail): FormState {
   };
 }
 
+/** Cedula como la busca el API: sin puntos/espacios ni digito de verificacion. */
+function normalizeDoc(raw: string): string {
+  return (raw.trim().split('-')[0] ?? '').replace(/[^0-9a-zA-Z]/g, '');
+}
+
+/** El valor de un campo despues de `ms` sin cambios (para no consultar en cada tecla). */
+function useDebounced<T>(value: T, ms: number): T {
+  const [v, setV] = useState(value);
+  useEffect(() => {
+    const t = setTimeout(() => setV(value), ms);
+    return () => clearTimeout(t);
+  }, [value, ms]);
+  return v;
+}
+
+/**
+ * Llena los datos del cliente sobre `f`: solo campos vacios o que lleno una
+ * busqueda anterior (lo que escribio el usuario no se toca). Con
+ * `overwriteAuto` tambien reemplaza lo que lleno otra busqueda (otra cedula).
+ */
+function withCustomer(
+  f: FormState,
+  c: WarrantyCustomer,
+  overwriteAuto: boolean,
+  auto: Set<FieldKey>,
+): { next: FormState; changed: FieldKey[] } {
+  const values: Record<(typeof CUSTOMER_FIELDS)[number], string | null> = {
+    customerName: c.name,
+    customerPhone: c.phone,
+    customerEmail: c.email,
+    city: c.city,
+  };
+  const next = { ...f };
+  const changed: FieldKey[] = [];
+  for (const key of CUSTOMER_FIELDS) {
+    const v = values[key]?.trim();
+    if (!v) continue;
+    const current = f[key].trim();
+    const typedByUser = current && !auto.has(key);
+    if (typedByUser || (current && !overwriteAuto)) continue;
+    if (f[key] !== v) changed.push(key);
+    next[key] = v;
+    auto.add(key);
+  }
+  return { next, changed };
+}
+
 /** Archivo elegido en el formulario (se sube cuando la garantia ya existe). */
 interface PickedFile {
   key: string;
@@ -124,10 +196,26 @@ interface PickedFile {
   preview: string | null;
 }
 
+/** Une listas sin repetir (sin importar mayusculas), en el orden dado. */
+function mergeOptions(...lists: string[][]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const list of lists) {
+    for (const v of list) {
+      const k = v.trim().toUpperCase();
+      if (!k || seen.has(k)) continue;
+      seen.add(k);
+      out.push(v.trim());
+    }
+  }
+  return out;
+}
+
 /**
- * "NUEVA GARANTIA" (y editar una existente): los mismos campos de la hoja de
- * calculo, por secciones. Las fotos y videos de recepcion se eligen aqui (los
- * que sean) y se suben a la conversacion de la garantia al radicarla.
+ * "NUEVA GARANTIA" (y editar una existente). Se arranca por la CEDULA: si el
+ * cliente existe (Alegra o una garantia anterior) sus datos se llenan solos;
+ * con "Traer facturas" se elige el producto facturado y se llenan tienda,
+ * equipo, IMEI, compra y proveedor. Todo queda editable.
  */
 export function WarrantyFormDialog({
   initial,
@@ -147,14 +235,50 @@ export function WarrantyFormDialog({
   const [uploading, setUploading] = useState<{ done: number; total: number; pct: number } | null>(
     null,
   );
+  const [picking, setPicking] = useState(false);
+  const [flashed, setFlashed] = useState<Set<FieldKey>>(new Set());
   const fileInput = useRef<HTMLInputElement>(null);
-  const set = <K extends keyof FormState>(key: K, value: FormState[K]) =>
+  /** Campos que lleno la busqueda (no el usuario): otra busqueda los puede cambiar. */
+  const autoFilled = useRef(new Set<FieldKey>());
+  const flashTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /**
+   * El ultimo estado confirmado: los llenados automaticos calculan el
+   * formulario nuevo de una vez sobre el (no dentro de un updater de
+   * setState, que React puede correr despues y perder lo que se cambio).
+   */
+  const formRef = useRef(form);
+  formRef.current = form;
+
+  const set = <K extends FieldKey>(key: K, value: FormState[K]) => {
+    autoFilled.current.delete(key);
     setForm((f) => ({ ...f, [key]: value }));
+  };
+
+  /** Resalta un momento los campos que se acaban de llenar solos. */
+  const flash = useCallback((keys: FieldKey[]) => {
+    if (keys.length === 0) return;
+    setFlashed(new Set(keys));
+    if (flashTimer.current) clearTimeout(flashTimer.current);
+    flashTimer.current = setTimeout(() => setFlashed(new Set()), 1800);
+  }, []);
+  useEffect(
+    () => () => {
+      if (flashTimer.current) clearTimeout(flashTimer.current);
+    },
+    [],
+  );
 
   const { data: suggestions } = useQuery({
     queryKey: ['warranty-suggestions'],
     queryFn: () => api.get<WarrantySuggestions>('/v1/warranties/suggestions'),
     staleTime: 5 * 60_000,
+  });
+  const { data: catalog, isLoading: loadingCatalog } = useQuery({
+    queryKey: ['warranty-alegra-catalog'],
+    queryFn: () => api.get<WarrantyAlegraCatalog>('/v1/warranties/alegra-catalog'),
+    staleTime: 10 * 60_000,
+    // Recien desplegado los proveedores se estan trayendo: se vuelve a mirar.
+    refetchInterval: (q) => (q.state.data && !q.state.data.refreshedAt ? 15_000 : false),
   });
   const { data: members = [] } = useQuery({
     queryKey: ['members'],
@@ -162,19 +286,105 @@ export function WarrantyFormDialog({
     staleTime: 60_000,
   });
 
-  const stores = useMemo(
-    () => mergeOptions(suggestions?.stores ?? [], DEFAULT_STORES),
-    [suggestions?.stores],
+  const storeGroups = useMemo<ComboGroup[]>(
+    () => [
+      {
+        options: mergeOptions(catalog?.stores ?? [], suggestions?.stores ?? [], DEFAULT_STORES),
+      },
+    ],
+    [catalog?.stores, suggestions?.stores],
   );
-  const brands = useMemo(
-    () => mergeOptions(suggestions?.brands ?? [], DEFAULT_BRANDS),
+  const brandGroups = useMemo<ComboGroup[]>(
+    () => [{ options: mergeOptions(suggestions?.brands ?? [], DEFAULT_BRANDS) }],
     [suggestions?.brands],
   );
+  const cityGroups = useMemo<ComboGroup[]>(
+    () => [{ options: suggestions?.cities ?? [] }],
+    [suggestions?.cities],
+  );
+  const supplierGroups = useMemo<ComboGroup[]>(
+    () => supplierOptionGroups(suggestions?.suppliers ?? [], catalog?.suppliers ?? []),
+    [suggestions?.suppliers, catalog?.suppliers],
+  );
+
+  // === El cliente por su cedula (solo al radicar: editando no se pisa nada) ===
+  const doc = normalizeDoc(useDebounced(form.customerDocument, 450));
+  const canLookup = doc.length >= 6;
+  const customerQuery = useQuery({
+    queryKey: ['warranty-customer', doc],
+    queryFn: () =>
+      api.get<WarrantyCustomer>(
+        `/v1/warranties/customer-lookup?document=${encodeURIComponent(doc)}`,
+      ),
+    enabled: !editing && canLookup,
+    staleTime: 2 * 60_000,
+    retry: false,
+  });
+  const appliedDoc = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (editing || !customerQuery.data || customerQuery.isFetching) return;
+    if (appliedDoc.current === doc) return;
+    appliedDoc.current = doc;
+    const c = customerQuery.data;
+    if (c.found) {
+      const { next, changed } = withCustomer(formRef.current, c, true, autoFilled.current);
+      setForm(next);
+      flash(changed);
+      return;
+    }
+    // Otra cedula y no existe: lo que se habia llenado del cliente anterior sale.
+    const next = { ...formRef.current };
+    let cleared = false;
+    for (const key of CUSTOMER_FIELDS) {
+      if (!autoFilled.current.has(key)) continue;
+      next[key] = '';
+      autoFilled.current.delete(key);
+      cleared = true;
+    }
+    if (cleared) setForm(next);
+  }, [customerQuery.data, customerQuery.isFetching, doc, editing, flash]);
+
+  /** Producto elegido en "Traer facturas": equipo, compra, tienda y proveedor. */
+  const applyInvoice = (
+    data: WarrantyCustomerInvoices,
+    inv: WarrantyInvoice,
+    item: WarrantyInvoiceItem,
+  ) => {
+    const patch: Partial<FormState> = {
+      store: inv.store,
+      deviceType: item.deviceType,
+      model: item.model,
+      purchaseDate: inv.date,
+      invoiceNumber: inv.number,
+    };
+    if (item.brand) patch.brand = item.brand;
+    if (item.serial) patch.serial = item.serial;
+    if (item.supplier) patch.supplier = item.supplier;
+    const keys = Object.keys(patch) as FieldKey[];
+    // Lo del producto lo eligio el usuario: queda como suyo.
+    for (const k of keys) autoFilled.current.delete(k);
+    let next: FormState = { ...formRef.current, ...patch };
+    const changed: FieldKey[] = [...keys];
+    if (data.customer.found) {
+      const r = withCustomer(next, data.customer, false, autoFilled.current);
+      next = r.next;
+      changed.push(...r.changed);
+    }
+    setForm(next);
+    flash(changed);
+    setPicking(false);
+    toast.success(`Datos de la factura ${inv.number}`, {
+      description: item.supplier
+        ? `${item.name} · proveedor ${item.supplier}`
+        : `${item.name}${item.imeis.length > 0 ? ' · el proveedor de este IMEI no está en el índice todavía' : ''}`,
+    });
+  };
 
   // Esc cierra + scroll del fondo bloqueado mientras el dialogo esta abierto.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !uploading) onClose();
+      if (e.key === 'Escape' && !uploading && !picking) onClose();
     };
     document.addEventListener('keydown', onKey);
     const prev = document.body.style.overflow;
@@ -183,14 +393,15 @@ export function WarrantyFormDialog({
       document.removeEventListener('keydown', onKey);
       document.body.style.overflow = prev;
     };
-  }, [onClose, uploading]);
+  }, [onClose, uploading, picking]);
 
   // Las vistas previas de las fotos se liberan al cerrar.
+  const filesRef = useRef(files);
+  filesRef.current = files;
   useEffect(
     () => () => {
-      for (const f of files) if (f.preview) URL.revokeObjectURL(f.preview);
+      for (const f of filesRef.current) if (f.preview) URL.revokeObjectURL(f.preview);
     },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );
 
@@ -260,14 +471,15 @@ export function WarrantyFormDialog({
     },
   });
 
-  const addFiles = (list: FileList | null) => {
-    if (!list) return;
-    const picked = Array.from(list).map((file) => ({
+  const addFiles = (list: FileList | File[] | null) => {
+    // Se copian YA: el input se limpia apenas vuelve el onChange y su FileList
+    // queda vacia (asi se perdian archivos al elegirlos).
+    const picked = keepUploadable(list ? Array.from(list) : []).map((file) => ({
       key: `${file.name}-${file.size}-${file.lastModified}-${Math.random()}`,
       file,
       preview: file.type.startsWith('image/') ? URL.createObjectURL(file) : null,
     }));
-    setFiles((prev) => [...prev, ...picked]);
+    if (picked.length > 0) setFiles((prev) => [...prev, ...picked]);
   };
   const removeFile = (key: string) =>
     setFiles((prev) => {
@@ -278,6 +490,7 @@ export function WarrantyFormDialog({
 
   if (typeof window === 'undefined') return null;
   const busy = save.isPending;
+  const c = customerQuery.data;
 
   return createPortal(
     <div
@@ -300,7 +513,7 @@ export function WarrantyFormDialog({
             <p className="truncate text-[11.5px] text-muted-foreground">
               {initial
                 ? 'Corrige los datos de la recepción. Cada cambio queda en la actividad.'
-                : 'Radica el equipo que el cliente trae a la tienda.'}
+                : 'Empieza por la cédula: si el cliente existe, sus datos se llenan solos.'}
             </p>
           </div>
           <button
@@ -315,69 +528,77 @@ export function WarrantyFormDialog({
         </div>
 
         <div className="min-h-0 flex-1 space-y-6 overflow-y-auto p-4 md:p-5">
-          <Section title="Recepción">
-            <div className="grid gap-3 sm:grid-cols-2">
-              <Field label="Fecha de recepción">
-                <Input
-                  type="date"
-                  value={form.receivedAt}
-                  max={todayIso()}
-                  onChange={(e) => set('receivedAt', e.target.value)}
-                />
-              </Field>
-              <Field label="Tienda">
-                <ComboInput
-                  value={form.store}
-                  onChange={(v) => set('store', v)}
-                  options={stores}
-                  placeholder="SMART MEDELLIN"
-                  id="wf-stores"
-                />
-              </Field>
-            </div>
-          </Section>
-
           <Section title="Cliente">
-            <div className="grid gap-3 sm:grid-cols-2">
-              <Field label="Nombre completo">
-                <Input
-                  value={form.customerName}
-                  onChange={(e) => set('customerName', e.target.value)}
-                  placeholder="Juliana Benítez Londoño"
-                />
-              </Field>
-              <Field label="Documento de identidad">
-                <Input
-                  inputMode="numeric"
-                  value={form.customerDocument}
-                  onChange={(e) => set('customerDocument', e.target.value)}
-                  placeholder="1020407471"
-                />
-              </Field>
-              <Field label="Teléfono">
-                <Input
-                  inputMode="tel"
-                  value={form.customerPhone}
-                  onChange={(e) => set('customerPhone', e.target.value)}
-                  placeholder="3188156528"
-                />
-              </Field>
-              <Field label="Correo (opcional)">
-                <Input
-                  type="email"
-                  value={form.customerEmail}
-                  onChange={(e) => set('customerEmail', e.target.value)}
-                  placeholder="cliente@gmail.com"
-                />
-              </Field>
-              <div className="sm:col-span-2">
+            <div className="space-y-3">
+              <div className="space-y-1.5">
+                <Label htmlFor="wf-doc">Cédula o NIT</Label>
+                <div className="flex gap-2">
+                  <Input
+                    id="wf-doc"
+                    inputMode="numeric"
+                    autoFocus={!editing}
+                    value={form.customerDocument}
+                    onChange={(e) => set('customerDocument', e.target.value)}
+                    placeholder="1020407471"
+                    className="font-mono"
+                    autoComplete="off"
+                  />
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className="shrink-0"
+                    disabled={normalizeDoc(form.customerDocument).length < 6}
+                    onClick={() => setPicking(true)}
+                    title="Ver las facturas del cliente y elegir el producto"
+                  >
+                    <ReceiptText className="h-4 w-4" />
+                    <span className="hidden sm:inline">Traer facturas</span>
+                    <span className="sm:hidden">Facturas</span>
+                  </Button>
+                </div>
+                {!editing ? (
+                  <CustomerStatus
+                    loading={canLookup && customerQuery.isFetching}
+                    customer={canLookup ? (c ?? null) : null}
+                    failed={canLookup && customerQuery.isError}
+                    typing={normalizeDoc(form.customerDocument) !== doc}
+                  />
+                ) : null}
+              </div>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <Field label="Nombre completo" flash={flashed.has('customerName')}>
+                  <Input
+                    value={form.customerName}
+                    onChange={(e) => set('customerName', e.target.value)}
+                    placeholder="Juliana Benítez Londoño"
+                  />
+                </Field>
+                <Field label="Teléfono" flash={flashed.has('customerPhone')}>
+                  <Input
+                    inputMode="tel"
+                    value={form.customerPhone}
+                    onChange={(e) => set('customerPhone', e.target.value)}
+                    placeholder="3188156528"
+                  />
+                </Field>
+                <Field label="Correo (opcional)" flash={flashed.has('customerEmail')}>
+                  <Input
+                    type="email"
+                    value={form.customerEmail}
+                    onChange={(e) => set('customerEmail', e.target.value)}
+                    placeholder="cliente@gmail.com"
+                  />
+                </Field>
                 <Field label="Ciudad">
-                  <ComboInput
+                  <SelectCombo
                     value={form.city}
                     onChange={(v) => set('city', v)}
-                    options={suggestions?.cities ?? []}
-                    placeholder="Pasto"
-                    id="wf-cities"
+                    groups={cityGroups}
+                    placeholder="Elegir o escribir la ciudad"
+                    searchPlaceholder="Buscar o escribir la ciudad…"
+                    normalize={upper}
+                    flash={flashed.has('city')}
+                    ariaLabel="Ciudad"
                   />
                 </Field>
               </div>
@@ -386,7 +607,12 @@ export function WarrantyFormDialog({
 
           <Section title="Equipo">
             <div className="space-y-3">
-              <div className="flex flex-wrap gap-1.5">
+              <div
+                className={cn(
+                  'flex flex-wrap gap-1.5 rounded-lg transition-shadow duration-300',
+                  flashed.has('deviceType') && 'ring-[3px] ring-accent/25 ring-offset-2 ring-offset-card',
+                )}
+              >
                 {DEVICE_TYPES.map((t) => (
                   <Pill key={t} active={form.deviceType === t} onClick={() => set('deviceType', t)}>
                     {WARRANTY_DEVICE_LABEL[t]}
@@ -395,15 +621,18 @@ export function WarrantyFormDialog({
               </div>
               <div className="grid gap-3 sm:grid-cols-2">
                 <Field label="Marca">
-                  <ComboInput
+                  <SelectCombo
                     value={form.brand}
                     onChange={(v) => set('brand', v)}
-                    options={brands}
-                    placeholder="APPLE"
-                    id="wf-brands"
+                    groups={brandGroups}
+                    placeholder="Elegir la marca"
+                    searchPlaceholder="Buscar o escribir la marca…"
+                    normalize={upper}
+                    flash={flashed.has('brand')}
+                    ariaLabel="Marca"
                   />
                 </Field>
-                <Field label="Referencia">
+                <Field label="Referencia" flash={flashed.has('model')}>
                   <Input
                     value={form.model}
                     onChange={(e) => set('model', e.target.value)}
@@ -411,7 +640,7 @@ export function WarrantyFormDialog({
                   />
                 </Field>
                 <div className="sm:col-span-2">
-                  <Field label="IMEI / serial">
+                  <Field label="IMEI / serial" flash={flashed.has('serial')}>
                     <Input
                       value={form.serial}
                       onChange={(e) => set('serial', e.target.value)}
@@ -425,8 +654,20 @@ export function WarrantyFormDialog({
           </Section>
 
           <Section title="Compra">
-            <div className="grid gap-3 sm:grid-cols-2">
-              <Field label="Fecha de compra">
+            <div className="grid gap-3 sm:grid-cols-3">
+              <Field label="Tienda / sede">
+                <SelectCombo
+                  value={form.store}
+                  onChange={(v) => set('store', v)}
+                  groups={storeGroups}
+                  placeholder="Elegir la tienda"
+                  searchPlaceholder="Buscar o escribir la tienda…"
+                  normalize={upper}
+                  flash={flashed.has('store')}
+                  ariaLabel="Tienda"
+                />
+              </Field>
+              <Field label="Fecha de compra" flash={flashed.has('purchaseDate')}>
                 <Input
                   type="date"
                   value={form.purchaseDate}
@@ -434,7 +675,7 @@ export function WarrantyFormDialog({
                   onChange={(e) => set('purchaseDate', e.target.value)}
                 />
               </Field>
-              <Field label="Factura No.">
+              <Field label="Factura No." flash={flashed.has('invoiceNumber')}>
                 <Input
                   value={form.invoiceNumber}
                   onChange={(e) => set('invoiceNumber', e.target.value)}
@@ -445,8 +686,18 @@ export function WarrantyFormDialog({
             </div>
           </Section>
 
-          <Section title="Cómo llega">
+          <Section title="Recepción">
             <div className="space-y-3">
+              <div className="grid gap-3 sm:grid-cols-3">
+                <Field label="Fecha de recepción">
+                  <Input
+                    type="date"
+                    value={form.receivedAt}
+                    max={todayIso()}
+                    onChange={(e) => set('receivedAt', e.target.value)}
+                  />
+                </Field>
+              </div>
               <Field label="Motivo de la garantía">
                 <TextArea
                   value={form.reason}
@@ -513,12 +764,12 @@ export function WarrantyFormDialog({
                 </select>
               </Field>
               <Field label="Proveedor (si ya se sabe)">
-                <ComboInput
+                <SupplierSelect
                   value={form.supplier}
                   onChange={(v) => set('supplier', v)}
-                  options={suggestions?.suppliers ?? []}
-                  placeholder="TECNOCELL"
-                  id="wf-suppliers"
+                  groups={supplierGroups}
+                  loading={loadingCatalog || Boolean(catalog && !catalog.refreshedAt)}
+                  flash={flashed.has('supplier')}
                 />
               </Field>
             </div>
@@ -551,6 +802,7 @@ export function WarrantyFormDialog({
                             <span className="line-clamp-2 break-all text-[10px]">
                               {f.file.name}
                             </span>
+                            <span className="font-mono text-[9.5px]">{fileSize(f.file.size)}</span>
                           </div>
                         )}
                         <button
@@ -558,7 +810,7 @@ export function WarrantyFormDialog({
                           onClick={() => removeFile(f.key)}
                           disabled={busy}
                           aria-label={`Quitar ${f.file.name}`}
-                          className="absolute right-1 top-1 flex h-6 w-6 items-center justify-center rounded-full bg-black/55 text-white opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
+                          className="absolute right-1 top-1 flex h-6 w-6 items-center justify-center rounded-full bg-black/55 text-white opacity-100 transition-opacity focus:opacity-100 md:opacity-0 md:group-hover:opacity-100"
                         >
                           <X className="h-3.5 w-3.5" />
                         </button>
@@ -620,9 +872,121 @@ export function WarrantyFormDialog({
           </Button>
         </div>
       </div>
+
+      {picking ? (
+        <InvoicePicker
+          document={normalizeDoc(form.customerDocument)}
+          onPick={applyInvoice}
+          onClose={() => setPicking(false)}
+        />
+      ) : null}
     </div>,
     document.body,
   );
+}
+
+/** Lo que se sabe del cliente mientras se escribe la cedula. */
+function CustomerStatus({
+  loading,
+  customer,
+  failed,
+  typing,
+}: {
+  loading: boolean;
+  customer: WarrantyCustomer | null;
+  failed: boolean;
+  typing: boolean;
+}) {
+  if (typing) return null;
+  if (loading) {
+    return (
+      <p className="flex items-center gap-1.5 text-[11.5px] text-muted-foreground">
+        <Loader2 className="h-3 w-3 animate-spin" />
+        Buscando al cliente en Alegra…
+      </p>
+    );
+  }
+  if (failed) {
+    return (
+      <p className="text-[11.5px] text-muted-foreground">
+        No se pudo consultar Alegra: llena los datos a mano.
+      </p>
+    );
+  }
+  if (!customer) return null;
+  if (!customer.found) {
+    return (
+      <p className="flex items-center gap-1.5 text-[11.5px] text-muted-foreground">
+        <UserRound className="h-3 w-3" />
+        Cliente nuevo: llena sus datos.
+      </p>
+    );
+  }
+  return (
+    <p className="flex items-center gap-1.5 text-[11.5px] font-medium text-emerald-700 dark:text-emerald-400">
+      <CheckCircle2 className="h-3.5 w-3.5" />
+      {customer.source === 'alegra'
+        ? `Cliente de ${customer.company ?? 'Alegra'}: sus datos quedaron llenos`
+        : 'Cliente de una garantía anterior: sus datos quedaron llenos'}
+    </p>
+  );
+}
+
+/** Proveedor: los ya usados en garantias primero y luego los de Alegra. */
+export function supplierOptionGroups(used: string[], fromAlegra: string[]): ComboGroup[] {
+  const groups: ComboGroup[] = [];
+  if (used.length > 0) groups.push({ label: 'Usados en garantías', options: used });
+  if (fromAlegra.length > 0) groups.push({ label: 'Proveedores de Alegra', options: fromAlegra });
+  return groups;
+}
+
+export function SupplierSelect({
+  value,
+  onChange,
+  groups,
+  loading,
+  flash,
+}: {
+  value: string;
+  onChange: (v: string) => void;
+  groups: ComboGroup[];
+  loading: boolean;
+  flash?: boolean;
+}) {
+  return (
+    <SelectCombo
+      value={value}
+      onChange={onChange}
+      groups={groups}
+      placeholder="Elegir el proveedor"
+      searchPlaceholder="Buscar o escribir el proveedor…"
+      normalize={upper}
+      loading={loading}
+      footer={loading ? 'Trayendo los proveedores de Alegra…' : undefined}
+      flash={flash}
+      ariaLabel="Proveedor"
+    />
+  );
+}
+
+/** Deja fuera (con aviso) lo que pase del tope por archivo. */
+export function keepUploadable(files: File[]): File[] {
+  const max = WARRANTY_FILE_MAX_MB * 1024 * 1024;
+  const ok = files.filter((f) => f.size <= max);
+  const big = files.filter((f) => f.size > max);
+  if (big.length > 0) {
+    toast.error(
+      big.length === 1
+        ? `«${big[0]!.name}» pesa ${fileSize(big[0]!.size)}: el máximo es ${WARRANTY_FILE_MAX_MB} MB.`
+        : `${big.length} archivos pasan de ${WARRANTY_FILE_MAX_MB} MB y no se agregaron.`,
+    );
+  }
+  return ok;
+}
+
+export function fileSize(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
 /** Sube un archivo a la conversacion de la garantia con su etiqueta. */
@@ -646,24 +1010,18 @@ export function uploadWarrantyFile(
 
 function requiredMissing(f: FormState): string[] {
   const out: string[] = [];
-  if (!f.receivedAt) out.push('fecha de recepción');
-  if (f.store.trim().length < 2) out.push('tienda');
-  if (f.customerName.trim().length < 2) out.push('nombre');
   if (f.customerDocument.trim().length < 3) out.push('documento');
+  if (f.customerName.trim().length < 2) out.push('nombre');
   if (f.customerPhone.trim().length < 5) out.push('teléfono');
   if (f.city.trim().length < 2) out.push('ciudad');
   if (!f.brand.trim()) out.push('marca');
   if (!f.model.trim()) out.push('referencia');
   if (f.serial.trim().length < 3) out.push('IMEI/serial');
+  if (f.store.trim().length < 2) out.push('tienda');
+  if (!f.receivedAt) out.push('fecha de recepción');
   if (f.reason.trim().length < 3) out.push('motivo');
   if (f.physicalCondition.trim().length < 2) out.push('estado físico');
   return out;
-}
-
-/** Lo que ya existe primero (mas usado), luego los de la hoja que falten. */
-function mergeOptions(fromDb: string[], defaults: string[]): string[] {
-  const seen = new Set(fromDb.map((v) => v.toUpperCase()));
-  return [...fromDb, ...defaults.filter((d) => !seen.has(d.toUpperCase()))];
 }
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
@@ -677,44 +1035,28 @@ function Section({ title, children }: { title: string; children: React.ReactNode
   );
 }
 
-function Field({ label, children }: { label: string; children: React.ReactNode }) {
+/** Campo con etiqueta; `flash` lo resalta un momento (se acaba de llenar solo). */
+function Field({
+  label,
+  flash,
+  children,
+}: {
+  label: string;
+  flash?: boolean;
+  children: React.ReactNode;
+}) {
   return (
     <div className="space-y-1.5">
       <Label>{label}</Label>
-      {children}
+      <div
+        className={cn(
+          'rounded-md transition-shadow duration-500',
+          flash && 'shadow-[0_0_0_3px_hsl(var(--accent)/0.25)]',
+        )}
+      >
+        {children}
+      </div>
     </div>
-  );
-}
-
-/** Campo de texto con sugerencias (datalist): se puede elegir o escribir uno nuevo. */
-function ComboInput({
-  value,
-  onChange,
-  options,
-  placeholder,
-  id,
-}: {
-  value: string;
-  onChange: (v: string) => void;
-  options: string[];
-  placeholder?: string;
-  id: string;
-}) {
-  return (
-    <>
-      <Input
-        list={id}
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        placeholder={placeholder}
-        autoComplete="off"
-      />
-      <datalist id={id}>
-        {options.map((o) => (
-          <option key={o} value={o} />
-        ))}
-      </datalist>
-    </>
   );
 }
 

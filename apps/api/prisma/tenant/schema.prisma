@@ -729,8 +729,10 @@ model AuditLog {
 model Warranty {
   id                String    @id @default(cuid())
   number            Int       @unique
+  /// received|at_supplier|closed
   status            String    @default("received")
-  /// Como termino (solo si esta lista o cerrada): repaired|replaced|refunded|denied.
+  /// Motivo de cierre: clave de uno fijo (repaired|replaced|refunded|denied) o
+  /// el texto de uno agregado por el equipo (WarrantyResolutionOption.label).
   resolution        String?
   receivedAt        DateTime
   /// Tienda que la recibe ("SMART MEDELLIN"...). Texto: no son las sedes de pedidos.
@@ -791,6 +793,16 @@ model WarrantyMessage {
   warranty Warranty @relation(fields: [warrantyId], references: [id], onDelete: Cascade)
 
   @@index([warrantyId, createdAt])
+}
+
+/// Motivos de cierre que agrega el equipo (ademas de los fijos). Quedan para
+/// todos; la garantia guarda el TEXTO, asi quitar uno no deja cierres sin nombre.
+model WarrantyResolutionOption {
+  id            String   @id @default(cuid())
+  label         String   @unique
+  createdById   String
+  createdByName String
+  createdAt     DateTime @default(now())
 }
 
 /// Linea de tiempo de la garantia: creada, cambios de estado, ediciones.

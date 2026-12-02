@@ -4,7 +4,6 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  ArrowLeft,
   ArrowRight,
   Download,
   FileText,
@@ -13,12 +12,13 @@ import {
   Loader2,
   MessageSquare,
   Paperclip,
-  PackageCheck,
   Pencil,
+  Plus,
   RotateCcw,
   SendHorizontal,
   ShieldCheck,
   Truck,
+  Undo2,
   X,
 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -26,15 +26,15 @@ import {
   WARRANTY_ACCESSORY_LABEL,
   WARRANTY_DEVICE_LABEL,
   WARRANTY_FILE_TAG_LABEL,
-  WARRANTY_RESOLUTION_LABEL,
-  WARRANTY_STATUS_LABEL,
   WARRANTY_TRANSITIONS,
-  warrantyResolutionSchema,
+  warrantyResolutionLabel,
+  warrantyStatusLabel,
+  type WarrantyAlegraCatalog,
   type WarrantyDetail,
   type WarrantyEvent,
   type WarrantyFileTag,
   type WarrantyMessage,
-  type WarrantyResolution,
+  type WarrantyResolutionOption,
   type WarrantyStatus,
   type WarrantySuggestions,
 } from '@smartlogistica/shared';
@@ -48,7 +48,16 @@ import { isAdmin } from '@/lib/rbac';
 import { cn, titleCaseName } from '@/lib/utils';
 
 import { ImageLightbox } from '../orders/image-lightbox';
-import { Pill, TextArea, WarrantyFormDialog, uploadWarrantyFile } from './warranty-form';
+import {
+  Pill,
+  SupplierSelect,
+  TextArea,
+  WarrantyFormDialog,
+  fileSize,
+  keepUploadable,
+  supplierOptionGroups,
+  uploadWarrantyFile,
+} from './warranty-form';
 import {
   AgeChip,
   WarrantyStatusBadge,
@@ -61,44 +70,55 @@ import {
 
 type Tab = 'conversacion' | 'detalle' | 'actividad';
 
-const RESOLUTIONS = warrantyResolutionSchema.options;
+interface TransitionCopy {
+  title: string;
+  action: string;
+  hint: string;
+  icon: typeof Truck;
+}
 
-/** Titulo y explicacion de cada cambio de estado (el dialogo y los botones). */
-const TRANSITION_COPY: Record<
-  WarrantyStatus,
-  { title: string; action: string; hint: string; icon: typeof Truck }
-> = {
-  at_supplier: {
-    title: 'Enviar al proveedor',
-    action: 'Enviar a proveedor',
-    hint: 'El equipo sale de la tienda hacia el proveedor o el servicio técnico.',
-    icon: Truck,
-  },
-  ready: {
-    title: 'Lista para entregar',
-    action: 'Marcar lista',
-    hint: 'El equipo ya está resuelto y espera a que el cliente lo recoja.',
-    icon: PackageCheck,
-  },
-  closed: {
-    title: 'Cerrar garantía',
-    action: 'Cerrar garantía',
-    hint: 'El cliente ya recibió su solución (o se le explicó que no procede).',
-    icon: ShieldCheck,
-  },
-  received: {
-    title: 'Devolver a Recibida',
-    action: 'Devolver a Recibida',
-    hint: 'El equipo vuelve a la tienda sin resolverse.',
-    icon: ArrowLeft,
-  },
-};
+/**
+ * Titulo, boton y explicacion de cada cambio, segun DESDE donde se hace:
+ * "Recibida" se cierra directo (el proveedor es opcional); desde el proveedor
+ * se cierra o regresa sin resolver; una cerrada solo se reabre.
+ */
+function transitionCopy(from: WarrantyStatus, to: WarrantyStatus): TransitionCopy {
+  if (to === 'at_supplier') {
+    return {
+      title: 'Enviar al proveedor',
+      action: 'Enviar a proveedor',
+      hint: 'Solo si hace falta: el equipo sale hacia el proveedor o el servicio técnico.',
+      icon: Truck,
+    };
+  }
+  if (to === 'closed') {
+    return {
+      title: 'Cerrar garantía',
+      action: 'Cerrar garantía',
+      hint: 'El cliente ya tiene su solución (o se le explicó que no procede).',
+      icon: ShieldCheck,
+    };
+  }
+  if (from === 'closed') {
+    return {
+      title: 'Reabrir garantía',
+      action: 'Reabrir',
+      hint: 'Vuelve a quedar en trámite como Recibida.',
+      icon: RotateCcw,
+    };
+  }
+  return {
+    title: 'Regresó sin resolver',
+    action: 'Regresó sin resolver',
+    hint: 'El proveedor devolvió el equipo sin solución: vuelve a la tienda como Recibida.',
+    icon: Undo2,
+  };
+}
 
-/** El paso "natural" desde cada estado (el boton principal). */
+/** El paso "natural" desde cada estado (el boton principal): cerrar. */
 const NEXT_STEP: Partial<Record<WarrantyStatus, WarrantyStatus>> = {
-  received: 'at_supplier',
-  at_supplier: 'ready',
-  ready: 'closed',
+  received: 'closed',
+  at_supplier: 'closed',
 };
 
 export function WarrantyDrawer({ id, onClose }: { id: string; onClose: () => void }) {
@@ -189,9 +209,10 @@ function DrawerContent({ id, onClose }: { id: string; onClose: () => void }) {
 
   // Reabrir una cerrada es de administradores (el API tambien lo exige).
   const allowed =
-    w.status === 'closed' && !isAdmin(me?.role) ? [] : WARRANTY_TRANSITIONS[w.status];
+    w.status === 'closed' && !isAdmin(me?.role) ? [] : (WARRANTY_TRANSITIONS[w.status] ?? []);
   const next = NEXT_STEP[w.status];
   const secondary = allowed.filter((s) => s !== next);
+  const NextIcon = next ? transitionCopy(w.status, next).icon : null;
 
   return (
     <>
@@ -240,26 +261,18 @@ function DrawerContent({ id, onClose }: { id: string; onClose: () => void }) {
 
           {allowed.length > 0 ? (
             <div className="relative mt-4 flex flex-wrap items-center gap-2">
-              {next && allowed.includes(next) ? (
+              {next && NextIcon && allowed.includes(next) ? (
                 <Button size="sm" onClick={() => setTransition(next)}>
-                  {(() => {
-                    const Icon = TRANSITION_COPY[next].icon;
-                    return <Icon className="h-4 w-4" />;
-                  })()}
-                  {TRANSITION_COPY[next].action}
+                  <NextIcon className="h-4 w-4" />
+                  {transitionCopy(w.status, next).action}
                 </Button>
               ) : null}
               {secondary.map((s) => {
-                const reopen = w.status === 'closed' && s === 'received';
-                const Icon = reopen ? RotateCcw : TRANSITION_COPY[s].icon;
+                const copy = transitionCopy(w.status, s);
                 return (
                   <Button key={s} size="sm" variant="outline" onClick={() => setTransition(s)}>
-                    <Icon className="h-4 w-4" />
-                    {reopen
-                      ? 'Reabrir'
-                      : s === 'at_supplier' && w.status === 'ready'
-                        ? 'Devolver a proveedor'
-                        : TRANSITION_COPY[s].action}
+                    <copy.icon className="h-4 w-4" />
+                    {copy.action}
                   </Button>
                 );
               })}
@@ -352,11 +365,21 @@ function DrawerContent({ id, onClose }: { id: string; onClose: () => void }) {
 // === Cambio de estado ===
 
 /** Que archivo se pide en cada paso (va a la conversacion con esa etiqueta). */
-const TRANSITION_TAG: Partial<Record<WarrantyStatus, WarrantyFileTag>> = {
-  at_supplier: 'proveedor',
-  ready: 'proveedor',
-  closed: 'cierre',
-};
+function transitionTag(from: WarrantyStatus, to: WarrantyStatus): WarrantyFileTag | null {
+  if (to === 'at_supplier') return 'proveedor';
+  if (to === 'closed') return 'cierre';
+  // Regreso del proveedor: como volvio el equipo.
+  if (to === 'received' && from === 'at_supplier') return 'proveedor';
+  return null;
+}
+
+interface PickedFile {
+  key: string;
+  file: File;
+}
+
+/** null = en cola, 0-100 = subiendo, 'done' / 'error' al terminar. */
+type UploadState = number | 'done' | 'error' | null;
 
 function StatusDialog({
   warranty,
@@ -369,25 +392,79 @@ function StatusDialog({
   onClose: () => void;
   onDone: () => void;
 }) {
-  const reopen = warranty.status === 'closed' && to === 'received';
-  const copy = TRANSITION_COPY[to];
+  const me = useCurrentUser();
+  const qc = useQueryClient();
+  const from = warranty.status;
+  const copy = transitionCopy(from, to);
+  const reopen = from === 'closed' && to === 'received';
   const [supplier, setSupplier] = useState(warranty.supplier ?? '');
   const [sentAt, setSentAt] = useState(todayIso());
-  const [resolution, setResolution] = useState<WarrantyResolution | null>(warranty.resolution);
+  const [resolution, setResolution] = useState<string | null>(null);
   const [note, setNote] = useState('');
-  const [files, setFiles] = useState<File[]>([]);
-  const [progress, setProgress] = useState<string | null>(null);
+  const [files, setFiles] = useState<PickedFile[]>([]);
+  const [uploads, setUploads] = useState<Record<string, UploadState>>({});
+  const [adding, setAdding] = useState(false);
+  const [newLabel, setNewLabel] = useState('');
   const fileInput = useRef<HTMLInputElement>(null);
-  const tag = TRANSITION_TAG[to] ?? null;
+  const tag = transitionTag(from, to);
+  const admin = isAdmin(me?.role);
+
+  const needsResolution = to === 'closed';
+  const needsNote = to === 'closed' || to === 'received';
 
   const { data: suggestions } = useQuery({
     queryKey: ['warranty-suggestions'],
     queryFn: () => api.get<WarrantySuggestions>('/v1/warranties/suggestions'),
     staleTime: 5 * 60_000,
+    enabled: to === 'at_supplier',
+  });
+  const { data: catalog, isLoading: loadingCatalog } = useQuery({
+    queryKey: ['warranty-alegra-catalog'],
+    queryFn: () => api.get<WarrantyAlegraCatalog>('/v1/warranties/alegra-catalog'),
+    staleTime: 10 * 60_000,
+    enabled: to === 'at_supplier',
+  });
+  const supplierGroups = useMemo(
+    () => supplierOptionGroups(suggestions?.suppliers ?? [], catalog?.suppliers ?? []),
+    [suggestions?.suppliers, catalog?.suppliers],
+  );
+
+  const { data: resolutions = [], isLoading: loadingResolutions } = useQuery({
+    queryKey: ['warranty-resolutions'],
+    queryFn: () => api.get<WarrantyResolutionOption[]>('/v1/warranties/resolutions'),
+    staleTime: 5 * 60_000,
+    enabled: needsResolution,
   });
 
-  const needsResolution = to === 'ready' || to === 'closed';
-  const needsNote = to === 'closed' || to === 'received';
+  const addResolution = useMutation({
+    mutationFn: (label: string) =>
+      api.post<WarrantyResolutionOption>('/v1/warranties/resolutions', { label }),
+    onSuccess: (opt) => {
+      qc.setQueryData<WarrantyResolutionOption[]>(['warranty-resolutions'], (old = []) =>
+        old.some((o) => o.value === opt.value) ? old : [...old, opt],
+      );
+      setResolution(opt.value);
+      setAdding(false);
+      setNewLabel('');
+    },
+    onError: (err) =>
+      toast.error(err instanceof ApiError ? err.message : 'No se pudo agregar el motivo'),
+  });
+
+  const removeResolution = useMutation({
+    mutationFn: (opt: WarrantyResolutionOption) =>
+      api.delete(`/v1/warranties/resolutions/${opt.id}`).then(() => opt),
+    onSuccess: (opt) => {
+      qc.setQueryData<WarrantyResolutionOption[]>(['warranty-resolutions'], (old = []) =>
+        old.filter((o) => o.id !== opt.id),
+      );
+      if (resolution === opt.value) setResolution(null);
+      toast.success(`Se quitó «${opt.label}» (las cerradas con ese motivo lo conservan)`);
+    },
+    onError: (err) =>
+      toast.error(err instanceof ApiError ? err.message : 'No se pudo quitar el motivo'),
+  });
+
   const canSubmit =
     (to !== 'at_supplier' || supplier.trim().length > 0) &&
     (!needsResolution || resolution !== null) &&
@@ -402,30 +479,57 @@ function StatusDialog({
         resolution: needsResolution ? resolution : null,
         note: note.trim() || null,
       });
+      // El estado ya cambio: los archivos van despues, uno por uno, cada uno
+      // con su barra. Si alguno falla el cambio NO se deshace.
       let failed = 0;
-      for (let i = 0; i < files.length; i++) {
-        setProgress(`Subiendo ${i + 1} de ${files.length}…`);
+      for (const it of files) {
+        setUploads((u) => ({ ...u, [it.key]: 0 }));
         try {
-          await uploadWarrantyFile(warranty.id, files[i]!, tag);
+          await uploadWarrantyFile(warranty.id, it.file, tag, (pct) =>
+            setUploads((u) => ({ ...u, [it.key]: pct })),
+          );
+          setUploads((u) => ({ ...u, [it.key]: 'done' }));
         } catch {
           failed++;
+          setUploads((u) => ({ ...u, [it.key]: 'error' }));
         }
       }
-      setProgress(null);
-      if (failed > 0)
-        toast.error(`${failed} archivo(s) no se subieron: súbelos en la conversación.`);
+      return failed;
     },
-    onSuccess: () => {
+    onSuccess: (failed) => {
       toast.success(
-        reopen ? 'Garantía reabierta' : `Garantía: ${WARRANTY_STATUS_LABEL[to].toLowerCase()}`,
+        reopen
+          ? 'Garantía reabierta'
+          : to === 'received'
+            ? 'Garantía de vuelta en tienda'
+            : `Garantía: ${warrantyStatusLabel(to).toLowerCase()}`,
       );
+      if (failed > 0) {
+        toast.error(
+          `${failed} archivo(s) no se subieron: súbelos desde la conversación.`,
+        );
+      }
       onDone();
     },
     onError: (err) => {
-      setProgress(null);
       toast.error(err instanceof ApiError ? err.message : 'No se pudo cambiar el estado');
     },
   });
+
+  // Esc cierra el dialogo (las listas abiertas se cierran primero solas).
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !submit.isPending) onClose();
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [onClose, submit.isPending]);
+
+  const submitNewLabel = () => {
+    const label = newLabel.replace(/\s+/g, ' ').trim();
+    if (label.length < 2 || addResolution.isPending) return;
+    addResolution.mutate(label);
+  };
 
   return createPortal(
     <div
@@ -438,15 +542,11 @@ function StatusDialog({
       >
         <div className="flex items-start gap-3 border-b border-border px-4 py-3">
           <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-accent/10 text-accent">
-            {reopen ? <RotateCcw className="h-4 w-4" /> : <copy.icon className="h-4 w-4" />}
+            <copy.icon className="h-4 w-4" />
           </span>
           <div className="min-w-0 flex-1">
-            <h3 className="text-[15px] font-semibold leading-tight">
-              {reopen ? 'Reabrir garantía' : copy.title}
-            </h3>
-            <p className="text-[11.5px] text-muted-foreground">
-              {reopen ? 'Vuelve a quedar en trámite como Recibida.' : copy.hint}
-            </p>
+            <h3 className="text-[15px] font-semibold leading-tight">{copy.title}</h3>
+            <p className="text-[11.5px] text-muted-foreground">{copy.hint}</p>
           </div>
         </div>
 
@@ -455,18 +555,12 @@ function StatusDialog({
             <div className="grid gap-3 sm:grid-cols-2">
               <div className="space-y-1.5 sm:col-span-2">
                 <Label>Proveedor</Label>
-                <Input
-                  list="wd-suppliers"
+                <SupplierSelect
                   value={supplier}
-                  onChange={(e) => setSupplier(e.target.value)}
-                  placeholder="TECNOCELL"
-                  autoComplete="off"
+                  onChange={setSupplier}
+                  groups={supplierGroups}
+                  loading={loadingCatalog}
                 />
-                <datalist id="wd-suppliers">
-                  {(suggestions?.suppliers ?? []).map((s) => (
-                    <option key={s} value={s} />
-                  ))}
-                </datalist>
               </div>
               <div className="space-y-1.5">
                 <Label>Fecha de entrega</Label>
@@ -482,14 +576,87 @@ function StatusDialog({
 
           {needsResolution ? (
             <div className="space-y-1.5">
-              <Label>¿Cómo se resolvió?</Label>
+              <Label>Motivo de cierre</Label>
               <div className="flex flex-wrap gap-1.5">
-                {RESOLUTIONS.map((r) => (
-                  <Pill key={r} active={resolution === r} onClick={() => setResolution(r)}>
-                    {WARRANTY_RESOLUTION_LABEL[r]}
-                  </Pill>
-                ))}
+                {loadingResolutions
+                  ? Array.from({ length: 4 }).map((_, i) => (
+                      <span key={i} className="h-7 w-24 animate-pulse rounded-full bg-muted" />
+                    ))
+                  : resolutions.map((r) => (
+                      <span key={r.value} className="group relative inline-flex">
+                        <Pill active={resolution === r.value} onClick={() => setResolution(r.value)}>
+                          {r.label}
+                        </Pill>
+                        {admin && r.id ? (
+                          <button
+                            type="button"
+                            aria-label={`Quitar el motivo ${r.label}`}
+                            title="Quitar este motivo de la lista"
+                            disabled={removeResolution.isPending}
+                            onClick={() => removeResolution.mutate(r)}
+                            className="absolute -right-1.5 -top-1.5 hidden h-4 w-4 items-center justify-center rounded-full border border-border bg-card text-muted-foreground shadow-sm hover:text-destructive group-hover:flex"
+                          >
+                            <X className="h-2.5 w-2.5" />
+                          </button>
+                        ) : null}
+                      </span>
+                    ))}
+                {!loadingResolutions && !adding ? (
+                  <button
+                    type="button"
+                    onClick={() => setAdding(true)}
+                    className="inline-flex items-center gap-1 rounded-full border border-dashed border-border px-2.5 py-1 text-[12px] font-medium text-muted-foreground transition hover:border-accent/60 hover:text-foreground"
+                  >
+                    <Plus className="h-3 w-3" />
+                    Agregar otro
+                  </button>
+                ) : null}
               </div>
+              {adding ? (
+                <div className="flex items-center gap-2 pt-1">
+                  <Input
+                    autoFocus
+                    value={newLabel}
+                    maxLength={60}
+                    onChange={(e) => setNewLabel(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        submitNewLabel();
+                      } else if (e.key === 'Escape') {
+                        e.stopPropagation();
+                        setAdding(false);
+                        setNewLabel('');
+                      }
+                    }}
+                    placeholder="Ej: Cambio por otra referencia"
+                    className="h-8 text-[13px]"
+                  />
+                  <Button
+                    size="sm"
+                    onClick={submitNewLabel}
+                    loading={addResolution.isPending}
+                    disabled={newLabel.trim().length < 2 || addResolution.isPending}
+                  >
+                    Agregar
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => {
+                      setAdding(false);
+                      setNewLabel('');
+                    }}
+                  >
+                    Cancelar
+                  </Button>
+                </div>
+              ) : null}
+              {adding ? (
+                <p className="text-[11px] text-muted-foreground">
+                  Queda en la lista para todos los cierres que vengan.
+                </p>
+              ) : null}
             </div>
           ) : null}
 
@@ -498,7 +665,9 @@ function StatusDialog({
               {to === 'closed'
                 ? 'Nota de cierre'
                 : to === 'received'
-                  ? 'Motivo'
+                  ? reopen
+                    ? 'Por qué se reabre'
+                    : 'Qué dijo el proveedor'
                   : 'Nota (opcional)'}
             </Label>
             <TextArea
@@ -509,7 +678,9 @@ function StatusDialog({
                 to === 'closed'
                   ? 'Se realiza cambio de dispositivo, IMEI nuevo 353754681052374'
                   : to === 'received'
-                    ? 'El proveedor devolvió el equipo sin revisar'
+                    ? reopen
+                      ? 'El cliente volvió con la misma falla'
+                      : 'El proveedor devolvió el equipo sin revisar'
                     : 'Guía o radicado del proveedor, observaciones…'
               }
             />
@@ -520,29 +691,60 @@ function StatusDialog({
               <Label>{WARRANTY_FILE_TAG_LABEL[tag]} (opcional)</Label>
               {files.length > 0 ? (
                 <ul className="space-y-1">
-                  {files.map((f, i) => (
-                    <li
-                      key={`${f.name}-${i}`}
-                      className="flex items-center gap-2 rounded-md border border-border px-2.5 py-1.5 text-[12.5px]"
-                    >
-                      <FileText className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                      <span className="min-w-0 flex-1 truncate">{f.name}</span>
-                      <button
-                        type="button"
-                        aria-label={`Quitar ${f.name}`}
-                        onClick={() => setFiles((prev) => prev.filter((_, j) => j !== i))}
-                        className="text-muted-foreground hover:text-destructive"
+                  {files.map((it) => {
+                    const state = uploads[it.key] ?? null;
+                    return (
+                      <li
+                        key={it.key}
+                        className="relative overflow-hidden rounded-md border border-border px-2.5 py-1.5 text-[12.5px]"
                       >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
-                    </li>
-                  ))}
+                        {typeof state === 'number' ? (
+                          <span
+                            aria-hidden
+                            className="absolute inset-y-0 left-0 bg-accent/10 transition-[width]"
+                            style={{ width: `${state}%` }}
+                          />
+                        ) : null}
+                        <span className="relative flex items-center gap-2">
+                          <FileText className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                          <span className="min-w-0 flex-1 truncate">{it.file.name}</span>
+                          <span
+                            className={cn(
+                              'shrink-0 font-mono text-[11px]',
+                              state === 'error' ? 'text-destructive' : 'text-muted-foreground',
+                            )}
+                          >
+                            {state === 'done'
+                              ? 'listo'
+                              : state === 'error'
+                                ? 'falló'
+                                : typeof state === 'number'
+                                  ? `${state}%`
+                                  : fileSize(it.file.size)}
+                          </span>
+                          {!submit.isPending && state === null ? (
+                            <button
+                              type="button"
+                              aria-label={`Quitar ${it.file.name}`}
+                              onClick={() =>
+                                setFiles((prev) => prev.filter((p) => p.key !== it.key))
+                              }
+                              className="text-muted-foreground hover:text-destructive"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          ) : null}
+                        </span>
+                      </li>
+                    );
+                  })}
                 </ul>
               ) : null}
               <button
                 type="button"
+                disabled={submit.isPending}
                 onClick={() => fileInput.current?.click()}
-                className="flex w-full items-center justify-center gap-2 rounded-lg border border-dashed border-border px-3 py-3 text-[12.5px] text-muted-foreground transition hover:border-accent/50 hover:bg-accent/5 hover:text-foreground"
+                className="flex w-full items-center justify-center gap-2 rounded-lg border border-dashed border-border px-3 py-3 text-[12.5px] text-muted-foreground transition hover:border-accent/50 hover:bg-accent/5 hover:text-foreground disabled:opacity-50"
               >
                 <Paperclip className="h-3.5 w-3.5" />
                 Adjuntar fotos, videos o PDF
@@ -554,9 +756,13 @@ function StatusDialog({
                 accept="image/*,video/*,application/pdf"
                 className="hidden"
                 onChange={(e) => {
-                  const list = e.target.files;
-                  if (list) setFiles((prev) => [...prev, ...Array.from(list)]);
+                  // Se copian YA: al limpiar el input el FileList se vacia, y si
+                  // React corre el updater despues los archivos se pierden.
+                  const picked = keepUploadable(Array.from(e.target.files ?? [])).map(
+                    (file, i) => ({ key: `${Date.now()}-${i}-${file.name}`, file }),
+                  );
                   e.target.value = '';
+                  if (picked.length > 0) setFiles((prev) => [...prev, ...picked]);
                 }}
               />
             </div>
@@ -564,7 +770,14 @@ function StatusDialog({
         </div>
 
         <div className="flex items-center justify-between gap-3 border-t border-border px-4 py-3">
-          <span className="text-[11.5px] text-muted-foreground">{progress ?? ''}</span>
+          <span className="text-[11.5px] text-muted-foreground">
+            {submit.isPending && files.length > 0
+              ? `Subiendo ${Math.min(
+                  files.length,
+                  Object.values(uploads).filter((s) => s === 'done' || s === 'error').length + 1,
+                )} de ${files.length}…`
+              : ''}
+          </span>
           <div className="flex gap-2">
             <Button variant="ghost" size="sm" onClick={onClose} disabled={submit.isPending}>
               Cancelar
@@ -575,7 +788,7 @@ function StatusDialog({
               loading={submit.isPending}
               disabled={!canSubmit || submit.isPending}
             >
-              {reopen ? 'Reabrir' : copy.action}
+              {copy.action}
               <ArrowRight className="h-4 w-4" />
             </Button>
           </div>
@@ -1031,7 +1244,7 @@ function DetailTab({
       </DetailSection>
 
       <DetailSection title="Seguimiento">
-        <Item label="Estado" value={WARRANTY_STATUS_LABEL[w.status]} />
+        <Item label="Estado" value={warrantyStatusLabel(w.status)} />
         <Item label="Responsable" value={w.assigneeName} />
         <Item label="Proveedor" value={w.supplier} />
         <Item
@@ -1040,7 +1253,7 @@ function DetailTab({
         />
         <Item
           label="Resolución"
-          value={w.resolution ? WARRANTY_RESOLUTION_LABEL[w.resolution] : null}
+          value={warrantyResolutionLabel(w.resolution)}
         />
         <Item label="Nota de cierre" value={w.closureNote} wide />
       </DetailSection>
@@ -1196,9 +1409,7 @@ function ActivityTab({ events }: { events: WarrantyEvent[] }) {
           title =
             e.fromStatus === 'closed'
               ? 'Reabierta'
-              : `${e.fromStatus ? WARRANTY_STATUS_LABEL[e.fromStatus] : '—'} → ${
-                  e.toStatus ? WARRANTY_STATUS_LABEL[e.toStatus] : '—'
-                }`;
+              : `${warrantyStatusLabel(e.fromStatus)} → ${warrantyStatusLabel(e.toStatus)}`;
         else title = 'Datos editados';
         const changes =
           e.type === 'updated' && e.data
@@ -1206,7 +1417,7 @@ function ActivityTab({ events }: { events: WarrantyEvent[] }) {
             : [];
         const resolution =
           e.type === 'status' && e.data && typeof e.data.resolution === 'string'
-            ? WARRANTY_RESOLUTION_LABEL[e.data.resolution as WarrantyResolution]
+            ? warrantyResolutionLabel(e.data.resolution)
             : null;
         return (
           <li key={e.id} className="relative flex gap-3 pb-5">

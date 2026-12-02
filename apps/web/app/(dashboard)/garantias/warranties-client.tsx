@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { usePathname, useSearchParams } from 'next/navigation';
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ChevronLeft, ChevronRight, Paperclip, Search, ShieldPlus, X } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Paperclip, Search, ShieldPlus, Truck, X } from 'lucide-react';
 import {
   WARRANTY_STATUS_LABEL,
   warrantyListFilterSchema,
@@ -33,11 +33,6 @@ const STAGES: { status: WarrantyStatus; sub: string; tint: string }[] = [
     status: 'at_supplier',
     sub: 'por fuera',
     tint: 'bg-amber-500/12 text-amber-600 dark:text-amber-400',
-  },
-  {
-    status: 'ready',
-    sub: 'para entregar',
-    tint: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
   },
   { status: 'closed', sub: 'resueltas', tint: 'bg-muted text-muted-foreground' },
 ];
@@ -107,7 +102,7 @@ export function WarrantiesClient() {
 
   const items = data?.items ?? [];
   const counts = data?.counts;
-  const openCount = counts ? counts.received + counts.at_supplier + counts.ready : null;
+  const openCount = counts ? counts.received + counts.at_supplier : null;
   const totalPages = data?.totalPages ?? 1;
 
   return (
@@ -146,7 +141,7 @@ export function WarrantiesClient() {
       </div>
 
       {/* Pulso por estado (filtra) */}
-      <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+      <div className="grid grid-cols-3 gap-2 md:gap-3">
         {STAGES.map((s) => {
           const Icon = STATUS_ICON[s.status];
           const active = status === s.status;
@@ -165,7 +160,7 @@ export function WarrantiesClient() {
                 <span className={cn('flex h-6 w-6 items-center justify-center rounded-md', s.tint)}>
                   <Icon className="h-3.5 w-3.5" />
                 </span>
-                {s.status === 'ready' ? 'Listas' : WARRANTY_STATUS_LABEL[s.status]}
+                {WARRANTY_STATUS_LABEL[s.status]}
               </div>
               {v === null ? (
                 <div className="h-7 w-10 animate-pulse rounded bg-muted" />
@@ -223,6 +218,7 @@ export function WarrantiesClient() {
                     <th className="px-3 py-2.5">Equipo</th>
                     <th className="px-3 py-2.5">Motivo</th>
                     <th className="px-3 py-2.5">Tienda</th>
+                    <th className="px-3 py-2.5">Proveedor</th>
                     <th className="px-3 py-2.5">Estado</th>
                     <th className="px-4 py-2.5 text-right">Días</th>
                   </tr>
@@ -329,6 +325,9 @@ function Row({ w, meId, onOpen }: { w: WarrantySummary; meId: string; onOpen: ()
       <td className="px-3 py-3 align-top text-[12.5px] text-muted-foreground">
         {titleCaseName(w.store)}
       </td>
+      <td className="max-w-[170px] px-3 py-3 align-top">
+        <SupplierCell w={w} />
+      </td>
       <td className="px-3 py-3 align-top">
         <div className="flex items-center gap-2">
           {w.assigneeId && w.assigneeName ? (
@@ -336,9 +335,6 @@ function Row({ w, meId, onOpen }: { w: WarrantySummary; meId: string; onOpen: ()
           ) : null}
           <WarrantyStatusBadge status={w.status} resolution={w.resolution} />
         </div>
-        {w.status === 'at_supplier' && w.supplier ? (
-          <p className="mt-1 truncate text-[11px] text-muted-foreground">{w.supplier}</p>
-        ) : null}
       </td>
       <td className="px-4 py-3 text-right align-top">
         <AgeChip receivedAt={w.receivedAt} closedAt={w.closedAt} closed={w.status === 'closed'} />
@@ -368,7 +364,33 @@ function Card({ w, onOpen }: { w: WarrantySummary; onOpen: () => void }) {
         {w.brand} {w.model} · <span className="font-mono">{w.serial}</span>
       </p>
       <p className="mt-1.5 line-clamp-2 text-[12.5px] text-foreground/80">{w.reason}</p>
+      {w.supplier ? (
+        <div className="mt-2">
+          <SupplierCell w={w} />
+        </div>
+      ) : null}
     </button>
+  );
+}
+
+/**
+ * Proveedor de la garantia. Si el equipo ESTA alla ahora se resalta en ambar
+ * (es lo que hay que perseguir); si ya volvio queda en gris como referencia.
+ */
+function SupplierCell({ w }: { w: WarrantySummary }) {
+  if (!w.supplier) return <span className="text-[12.5px] text-muted-foreground/50">—</span>;
+  const there = w.status === 'at_supplier';
+  return (
+    <span
+      title={there ? `El equipo está en ${w.supplier}` : w.supplier}
+      className={cn(
+        'inline-flex max-w-full items-center gap-1.5 truncate text-[12.5px]',
+        there ? 'font-medium text-amber-700 dark:text-amber-400' : 'text-muted-foreground',
+      )}
+    >
+      <Truck className="h-3.5 w-3.5 shrink-0" />
+      <span className="truncate">{w.supplier}</span>
+    </span>
   );
 }
 

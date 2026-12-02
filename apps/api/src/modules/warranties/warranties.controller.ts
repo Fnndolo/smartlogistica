@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Body,
   Controller,
+  Delete,
   Get,
   HttpCode,
   Param,
@@ -14,16 +15,22 @@ import {
 import { FileInterceptor } from '@nestjs/platform-express';
 import {
   createWarrantyMessageSchema,
+  createWarrantyResolutionSchema,
   createWarrantySchema,
   listWarrantiesQuerySchema,
   updateWarrantySchema,
   warrantyStatusChangeSchema,
   type CreateWarrantyMessageInput,
+  type CreateWarrantyResolutionInput,
   type ListWarrantiesQuery,
+  type WarrantyAlegraCatalog,
+  type WarrantyCustomer,
+  type WarrantyCustomerInvoices,
   type WarrantyDetail,
   type WarrantyInput,
   type WarrantyListResponse,
   type WarrantyMessage,
+  type WarrantyResolutionOption,
   type WarrantySuggestions,
 } from '@smartlogistica/shared';
 import type { z } from 'zod';
@@ -32,9 +39,13 @@ import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { ZodValidationPipe } from '../../common/pipes/zod-validation.pipe';
 import type { AuthContext } from '../../common/types/authenticated-request';
 import { WarrantiesService } from './warranties.service';
+import { WarrantyLookupService } from './warranty-lookup.service';
 
-/** Tope por archivo (videos de recepcion incluidos). */
-const ATTACHMENT_MAX_BYTES = 50 * 1024 * 1024;
+/**
+ * Tope por archivo. Un video de recepcion grabado con el celular pesa facil
+ * 60-120 MB; el archivo se guarda en memoria solo mientras se sube a R2.
+ */
+const ATTACHMENT_MAX_BYTES = 150 * 1024 * 1024;
 
 interface UploadedFileLike {
   buffer: Buffer;
@@ -45,7 +56,10 @@ interface UploadedFileLike {
 /** GARANTIAS: todo el equipo las ve y las trabaja. */
 @Controller('warranties')
 export class WarrantiesController {
-  constructor(private readonly warranties: WarrantiesService) {}
+  constructor(
+    private readonly warranties: WarrantiesService,
+    private readonly lookup: WarrantyLookupService,
+  ) {}
 
   @Get()
   async list(
@@ -58,6 +72,50 @@ export class WarrantiesController {
   @Get('suggestions')
   async suggestions(): Promise<WarrantySuggestions> {
     return this.warranties.suggestions();
+  }
+
+  /** Proveedores de Alegra y una tienda por empresa (para los seleccionables). */
+  @Get('alegra-catalog')
+  async alegraCatalog(): Promise<WarrantyAlegraCatalog> {
+    return this.lookup.catalog();
+  }
+
+  /** Datos del cliente por su cedula/NIT (Alegra o una garantia anterior). */
+  @Get('customer-lookup')
+  async customerLookup(@Query('document') document: string | undefined): Promise<WarrantyCustomer> {
+    return this.lookup.customer(typeof document === 'string' ? document.slice(0, 30) : '');
+  }
+
+  /** "Traer facturas": las facturas del cliente en todas las empresas, con sus productos. */
+  @Get('customer-invoices')
+  async customerInvoices(
+    @Query('document') document: string | undefined,
+  ): Promise<WarrantyCustomerInvoices> {
+    return this.lookup.invoices(typeof document === 'string' ? document.slice(0, 30) : '');
+  }
+
+  @Get('resolutions')
+  async resolutions(): Promise<WarrantyResolutionOption[]> {
+    return this.warranties.listResolutions();
+  }
+
+  /** "Agregar otro" motivo de cierre: queda para todos. */
+  @Post('resolutions')
+  @HttpCode(201)
+  async addResolution(
+    @Body(new ZodValidationPipe(createWarrantyResolutionSchema)) body: CreateWarrantyResolutionInput,
+    @CurrentUser() user: AuthContext,
+  ): Promise<WarrantyResolutionOption> {
+    return this.warranties.addResolution(body.label, user);
+  }
+
+  @Delete('resolutions/:optionId')
+  @HttpCode(204)
+  async removeResolution(
+    @Param('optionId') optionId: string,
+    @CurrentUser() user: AuthContext,
+  ): Promise<void> {
+    await this.warranties.removeResolution(optionId, user);
   }
 
   @Post()
