@@ -5,7 +5,12 @@ import { Prisma } from '.prisma/tenant-client';
 import { getTenantContext } from '../../../infrastructure/tenant-context';
 import { extractValidImeis } from '../../ai/imei.util';
 import { AlegraAccountsService, foldName, type AlegraAccount } from './alegra-accounts.service';
-import { AlegraClient, ALEGRA_MAX_LIMIT, type AlegraBillDetail } from './alegra-client.service';
+import {
+  AlegraClient,
+  ALEGRA_MAX_LIMIT,
+  rateRemaining,
+  type AlegraBillDetail,
+} from './alegra-client.service';
 
 /** Estado del espejo por empresa, en AppSetting (sobrevive reinicios). */
 const STATE_KEY = 'alegraImeiSync';
@@ -14,14 +19,30 @@ const PROVIDERS_KEY = 'alegraProviders';
 /** Los proveedores casi no cambian: se vuelven a traer cada 12 h. */
 const PROVIDERS_TTL_MS = 12 * 3_600_000;
 
-/** Lo nuevo de cada pasada: con 10 min entre pasadas, 1 pagina sobra. */
-const FORWARD_MAX_PAGES = 5;
-/**
- * Historial por tramos: 10 paginas (300 compras) por empresa y pasada. La mas
- * grande (~6.700 compras) queda completa en unas 4 h, sin cargar a Alegra.
+/*
+ * El espejo NO debe competir con la facturacion: usa las mismas cuentas de
+ * Alegra. Medido el 2026-12-02: cada pagina de compras es una consulta pesada
+ * (5-12 s) y, pidiendolas seguidas, Alegra empezo a responder 429 a esa
+ * empresa durante la pasada (con el cupo de 150/min lejos de agotarse). Por
+ * eso: el historial solo de noche, pausa entre peticiones, se para si a la
+ * empresa le queda poco cupo y, ante un 429 o una espera agotada, descansa.
  */
-const BACKFILL_PAGES_PER_RUN = 10;
+
+/** Lo nuevo de cada pasada (y ponerse al dia si estuvo apagado): hasta 5 paginas. */
+const FORWARD_MAX_PAGES = 5;
+/** Historial por tramos, SOLO de noche: 5 paginas (150 compras) por empresa y pasada. */
+const BACKFILL_PAGES_PER_RUN = 5;
 const PAGE_TIMEOUT_MS = 45_000;
+/** Pausa entre peticiones del espejo: nunca rafagas contra Alegra. */
+const PAGE_GAP_MS = 2_500;
+/** Si a la empresa le quedan menos peticiones en el minuto, sigue en la proxima pasada. */
+const RATE_FLOOR = 75;
+/** Tras un 429, un 5xx o una espera agotada, esa empresa descansa media hora. */
+const COOLDOWN_MS = 30 * 60_000;
+/** De dia solo lo nuevo, y como mucho cada media hora por empresa. */
+const DAY_FORWARD_EVERY_MS = 30 * 60_000;
+/** Noche en Colombia ("desde-hasta", hora local UTC-5). ALEGRA_MIRROR_NIGHT la cambia. */
+const DEFAULT_NIGHT = '21-6';
 
 interface AccountState {
   /** Mayor id de compra ya visto: lo nuevo es lo que pasa de aqui. */
@@ -30,7 +51,32 @@ interface AccountState {
   backfillStart: number;
   backfillDone: boolean;
   lastRunAt: string | null;
+  /** Ultima vez que se leyo lo nuevo hasta topar con lo ya visto. */
+  lastForwardAt?: string | null;
+  /** Alegra respondio ocupado: no se le pide nada hasta esta hora. */
+  cooldownUntil?: string | null;
 }
+
+/** ¿Es de noche en Colombia (UTC-5, sin horario de verano)? "21-6" = 9 p. m. a 6 a. m. */
+export function isNightInColombia(
+  now: Date,
+  spec: string = process.env.ALEGRA_MIRROR_NIGHT ?? DEFAULT_NIGHT,
+): boolean {
+  const m = /^\s*(\d{1,2})\s*-\s*(\d{1,2})\s*$/.exec(spec);
+  const from = m ? Number(m[1]) : 21;
+  const to = m ? Number(m[2]) : 6;
+  const hour = (now.getUTCHours() + 24 - 5) % 24;
+  return from <= to ? hour >= from && hour < to : hour >= from || hour < to;
+}
+
+/** Alegra no da abasto: 429, 5xx o la espera se agoto. Hay que soltarla un rato. */
+export function alegraBusy(err: unknown): boolean {
+  const e = err as { response?: { status?: number }; code?: string };
+  const status = e?.response?.status ?? 0;
+  return status === 429 || status >= 500 || e?.code === 'ECONNABORTED' || e?.code === 'ETIMEDOUT';
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 type SyncState = Record<string, AccountState>;
 
@@ -87,6 +133,8 @@ export class AlegraMirrorService {
   private readonly logger = new Logger(AlegraMirrorService.name);
   /** Una sola pasada a la vez por tenant (en este proceso). */
   private readonly running = new Set<string>();
+  /** Pausa entre peticiones (las pruebas la ponen en 0). */
+  protected pageGapMs = PAGE_GAP_MS;
 
   constructor(
     private readonly client: AlegraClient,
@@ -101,9 +149,14 @@ export class AlegraMirrorService {
     try {
       const accounts = await this.accounts.list();
       if (accounts.length === 0) return { accounts: 0, bills: 0, imeis: 0 };
+      const now = new Date();
+      const night = isNightInColombia(now);
 
+      // Sin catalogo se trae ya (el seleccionable lo necesita); vencido, de noche.
       const catalog = await this.readProviders();
-      if (!catalog.refreshedAt || Date.now() - Date.parse(catalog.refreshedAt) > PROVIDERS_TTL_MS) {
+      const stale =
+        !catalog.refreshedAt || now.getTime() - Date.parse(catalog.refreshedAt) > PROVIDERS_TTL_MS;
+      if (!catalog.refreshedAt || (stale && night)) {
         await this.refreshProviders(accounts).catch((err: unknown) =>
           this.logger.warn(`Proveedores de Alegra sin actualizar: ${describe(err)}`),
         );
@@ -115,11 +168,29 @@ export class AlegraMirrorService {
       let bills = 0;
       let imeis = 0;
       for (const account of accounts) {
+        const st: AccountState = state[account.key] ?? {
+          maxBillId: null,
+          backfillStart: 0,
+          backfillDone: false,
+          lastRunAt: null,
+        };
+        state[account.key] = st;
+        if (st.cooldownUntil && Date.parse(st.cooldownUntil) > Date.now()) continue;
         try {
-          const r = await this.syncAccount(account, state, sisters);
+          const r = await this.syncAccount(account, st, sisters, night, now);
           bills += r.bills;
           imeis += r.imeis;
         } catch (err) {
+          if (alegraBusy(err)) {
+            // Alegra no da abasto: esta empresa descansa y la pasada se corta
+            // aqui (lo que falte sigue en la proxima, sin perder nada).
+            st.cooldownUntil = new Date(Date.now() + COOLDOWN_MS).toISOString();
+            this.logger.warn(
+              `Indice IMEI de ${account.companyName}: Alegra ocupado (${describe(err)}); descansa 30 min`,
+            );
+            await this.writeState(state);
+            break;
+          }
           this.logger.warn(`Indice IMEI de ${account.companyName}: ${describe(err)}`);
         }
         await this.writeState(state);
@@ -130,51 +201,83 @@ export class AlegraMirrorService {
     }
   }
 
+  /**
+   * Una empresa en una pasada. De dia: solo lo nuevo, cada media hora. De
+   * noche: lo nuevo y un tramo del historial. Siempre una peticion a la vez,
+   * con pausa entre ellas, y se para si a la empresa le queda poco cupo.
+   */
   private async syncAccount(
     account: AlegraAccount,
-    state: SyncState,
+    st: AccountState,
     sisters: Set<string>,
+    night: boolean,
+    now: Date,
   ): Promise<{ bills: number; imeis: number }> {
+    const forwardDue =
+      night ||
+      !st.lastForwardAt ||
+      now.getTime() - Date.parse(st.lastForwardAt) >= DAY_FORWARD_EVERY_MS;
+    const bootstrap = st.maxBillId === null;
+    const backfillDue = !st.backfillDone && (night || bootstrap);
+    if (!(forwardDue && !bootstrap) && !backfillDue) return { bills: 0, imeis: 0 };
+
     const http = await this.accounts.http(account);
-    const st: AccountState = state[account.key] ?? {
-      maxBillId: null,
-      backfillStart: 0,
-      backfillDone: false,
-      lastRunAt: null,
-    };
-    state[account.key] = st;
     let bills = 0;
     let imeis = 0;
-    let newest = st.maxBillId;
+    let requests = 0;
+    let lowQuota = false;
+    const page = async (start: number) => {
+      if (requests++ > 0) await sleep(this.pageGapMs);
+      const res = await this.client.listBillsById(http, start, PAGE_TIMEOUT_MS);
+      if (res.rateRemaining !== null && res.rateRemaining < RATE_FLOOR) lowQuota = true;
+      return res.bills;
+    };
+    const maxId = (batch: AlegraBillDetail[]) =>
+      batch.reduce((m, b) => Math.max(m, Number(b.id) || 0), 0);
 
-    // 1. LO NUEVO: paginas por id desc hasta topar con lo ya visto.
-    if (st.maxBillId !== null) {
+    // 1. LO NUEVO: paginas por id desc hasta topar con lo ya visto. Si se corta
+    // antes (poco cupo), maxBillId no se mueve y la proxima pasada repite.
+    if (forwardDue && !bootstrap) {
+      const seen = st.maxBillId!;
+      let newest = seen;
       let reached = false;
-      for (let page = 0; page < FORWARD_MAX_PAGES && !reached; page++) {
-        const batch = await this.client.listBillsById(http, page * ALEGRA_MAX_LIMIT, PAGE_TIMEOUT_MS);
-        const fresh = batch.filter((b) => Number(b.id) > st.maxBillId!);
+      let pages = 0;
+      while (pages < FORWARD_MAX_PAGES && !reached && !lowQuota) {
+        const batch = await page(pages * ALEGRA_MAX_LIMIT);
+        pages++;
+        const fresh = batch.filter((b) => Number(b.id) > seen);
         bills += fresh.length;
         imeis += await this.indexBills(fresh, account, sisters);
-        for (const b of batch) newest = Math.max(newest ?? 0, Number(b.id) || 0);
+        newest = Math.max(newest, maxId(batch));
         reached = fresh.length < batch.length || batch.length < ALEGRA_MAX_LIMIT;
       }
-      // Estuvo apagado mucho tiempo y lo nuevo no cupo: el historial vuelve a
-      // empezar desde arriba (lento pero sin huecos) en vez de saltarse compras.
-      if (!reached) {
+      if (reached) {
+        st.maxBillId = newest;
+        st.lastForwardAt = now.toISOString();
+      } else if (pages >= FORWARD_MAX_PAGES) {
+        // Estuvo apagado mucho tiempo y lo nuevo no cupo: el historial vuelve a
+        // empezar desde arriba (lento pero sin huecos) en vez de saltarse compras.
+        st.maxBillId = newest;
+        st.lastForwardAt = now.toISOString();
         st.backfillStart = 0;
         st.backfillDone = false;
       }
     }
 
-    // 2. EL HISTORIAL: un tramo por pasada. Las compras nuevas que llegan entre
-    // pasadas corren el desplazamiento hacia abajo: a lo sumo se re-lee alguna,
-    // nunca se salta ninguna.
-    if (!st.backfillDone) {
-      for (let page = 0; page < BACKFILL_PAGES_PER_RUN; page++) {
-        const batch = await this.client.listBillsById(http, st.backfillStart, PAGE_TIMEOUT_MS);
+    // 2. EL HISTORIAL: un tramo por pasada, de noche (la primera vez, una
+    // pagina para arrancar). Las compras nuevas que llegan entre pasadas corren
+    // el desplazamiento: a lo sumo se re-lee alguna, nunca se salta ninguna.
+    if (backfillDue && !lowQuota) {
+      const pagesThisRun = night ? BACKFILL_PAGES_PER_RUN : 1;
+      for (let p = 0; p < pagesThisRun && !lowQuota; p++) {
+        const batch = await page(st.backfillStart);
         bills += batch.length;
         imeis += await this.indexBills(batch, account, sisters);
-        for (const b of batch) newest = Math.max(newest ?? 0, Number(b.id) || 0);
+        if (st.maxBillId === null && batch.length > 0) {
+          // La primera pagina del historial ES lo mas nuevo.
+          st.maxBillId = maxId(batch);
+          st.lastForwardAt = now.toISOString();
+        }
         st.backfillStart += batch.length;
         if (batch.length < ALEGRA_MAX_LIMIT) {
           st.backfillDone = true;
@@ -184,7 +287,9 @@ export class AlegraMirrorService {
       }
     }
 
-    st.maxBillId = newest;
+    if (lowQuota) {
+      this.logger.log(`Indice IMEI de ${account.companyName}: Alegra con poco cupo; sigue luego`);
+    }
     st.lastRunAt = new Date().toISOString();
     return { bills, imeis };
   }
@@ -202,8 +307,7 @@ export class AlegraMirrorService {
     const records = new Map<string, ImeiRecord>();
     for (const bill of bills) {
       const lines = bill.purchases?.items ?? bill.items ?? [];
-      const billNumber =
-        bill.numberTemplate?.fullNumber ?? bill.billNumber ?? String(bill.id);
+      const billNumber = bill.numberTemplate?.fullNumber ?? bill.billNumber ?? String(bill.id);
       const billDate = bill.date ? new Date(`${bill.date.slice(0, 10)}T12:00:00.000Z`) : null;
       const providerName = cleanProviderName(bill.provider?.name);
       for (const line of lines) {
@@ -290,7 +394,8 @@ export class AlegraMirrorService {
     const list = accounts ?? (await this.accounts.list());
     const names = new Map<string, string>();
     let anyOk = false;
-    for (const account of list) {
+    for (const [i, account] of list.entries()) {
+      if (i > 0) await sleep(this.pageGapMs);
       try {
         const http: AxiosInstance = await this.accounts.http(account);
         for (const p of await this.client.listProviders(http)) {
@@ -338,7 +443,16 @@ export class AlegraMirrorService {
 }
 
 function describe(err: unknown): string {
-  const e = err as { response?: { status?: number }; code?: string; message?: string };
-  if (e?.response?.status) return `HTTP ${e.response.status}`;
+  const e = err as {
+    response?: { status?: number; data?: unknown; headers?: unknown };
+    code?: string;
+    message?: string;
+  };
+  if (e?.response?.status) {
+    // El cupo y el cuerpo dicen POR QUE Alegra rechazo (para no adivinar).
+    const left = rateRemaining(e.response.headers);
+    const body = e.response.data ? JSON.stringify(e.response.data).slice(0, 160) : '';
+    return `HTTP ${e.response.status}${left !== null ? ` (cupo ${left})` : ''}${body ? ` ${body}` : ''}`;
+  }
   return e?.code ?? e?.message ?? String(err);
 }

@@ -34,6 +34,23 @@ const CONTACT_TIMEOUT_MS = 9_000;
 const INVOICES_TIMEOUT_MS = 20_000;
 /** El mismo documento se consulta varias veces seguidas (escribir, traer facturas). */
 const CUSTOMER_CACHE_MS = 2 * 60_000;
+/** Alegra dijo "ocupado" (429/5xx): una sola segunda oportunidad, tras esta pausa. */
+const BUSY_RETRY_MS = 1_500;
+
+/**
+ * Una consulta a Alegra con UNA segunda oportunidad si responde ocupado (429 o
+ * 5xx). Las esperas agotadas no se repiten: ya se espero lo suficiente.
+ */
+async function onceMoreIfBusy<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    const status = (err as { response?: { status?: number } })?.response?.status ?? 0;
+    if (status !== 429 && status < 500) throw err;
+    await new Promise<void>((resolve) => setTimeout(resolve, BUSY_RETRY_MS));
+    return fn();
+  }
+}
 
 const EMPTY_CUSTOMER: WarrantyCustomer = {
   found: false,
@@ -67,8 +84,15 @@ function cleanEmail(value: string): string | null {
 }
 
 /** "Bogotá, D.c." -> "BOGOTA"; "Medellín" -> "MEDELLIN". */
-function cleanCity(value: string | null | undefined): string | null {
-  const v = foldName((value ?? '').split(',')[0]);
+/**
+ * Solo la ciudad: Alegra la guarda con el departamento pegado ("Bogotá, D.C.",
+ * "BOGOTA (C/MARCA)", "VILLAVICENCIO (META)") y la garantia lleva "BOGOTA".
+ */
+export function cleanCity(value: string | null | undefined): string | null {
+  const head = (value ?? '').split(/[,(]/)[0] ?? '';
+  const v = foldName(head)
+    .replace(/\s+D\.?\s?C\.?$/, '')
+    .trim();
   return v.length >= 2 ? v : null;
 }
 
@@ -142,7 +166,9 @@ export class WarrantyLookupService {
       accounts.map(async (account): Promise<WarrantyCustomer | null> => {
         try {
           const http = await this.accounts.http(account);
-          const rows = await this.alegra.findContactsByIdentification(http, doc, CONTACT_TIMEOUT_MS);
+          const rows = await onceMoreIfBusy(() =>
+            this.alegra.findContactsByIdentification(http, doc, CONTACT_TIMEOUT_MS),
+          );
           const contact = rows.find((r) => {
             const ident =
               str(r.identification) ||
@@ -164,8 +190,7 @@ export class WarrantyLookupService {
 
   private toCustomer(contact: Record<string, unknown>, account: AlegraAccount): WarrantyCustomer {
     const address = contact.address as { city?: unknown } | null | undefined;
-    const phone =
-      str(contact.phonePrimary) || str(contact.mobile) || str(contact.phoneSecondary);
+    const phone = str(contact.phonePrimary) || str(contact.mobile) || str(contact.phoneSecondary);
     return {
       found: true,
       source: 'alegra',
@@ -209,10 +234,8 @@ export class WarrantyLookupService {
         accounts.map(async (account, idx) => {
           try {
             const http = await this.accounts.http(account);
-            const rows = await this.alegra.listInvoicesByClientIdentification(
-              http,
-              doc,
-              INVOICES_TIMEOUT_MS,
+            const rows = await onceMoreIfBusy(() =>
+              this.alegra.listInvoicesByClientIdentification(http, doc, INVOICES_TIMEOUT_MS),
             );
             // Solo las de ESTE cliente (por si acaso) y no las anuladas.
             return rows
@@ -255,7 +278,11 @@ export class WarrantyLookupService {
     return { customer: finalCustomer, invoices, failedCompanies: failed };
   }
 
-  private toInvoice(row: AlegraInvoiceListRow, account: AlegraAccount, idx: number): WarrantyInvoice {
+  private toInvoice(
+    row: AlegraInvoiceListRow,
+    account: AlegraAccount,
+    idx: number,
+  ): WarrantyInvoice {
     const total = row.total != null ? Number(row.total) : NaN;
     return {
       id: `${idx}:${row.id}`,
