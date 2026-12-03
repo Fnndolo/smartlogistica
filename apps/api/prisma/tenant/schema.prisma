@@ -729,7 +729,8 @@ model AuditLog {
 model Warranty {
   id                String    @id @default(cuid())
   number            Int       @unique
-  /// received|at_supplier|closed
+  /// Clave fija (received|at_supplier|closed) o el NOMBRE de un estado del
+  /// medio que agrego el equipo (WarrantyStageOption.label, "En reparación").
   status            String    @default("received")
   /// Motivo de cierre: clave de uno fijo (repaired|replaced|refunded|denied) o
   /// el texto de uno agregado por el equipo (WarrantyResolutionOption.label).
@@ -798,6 +799,17 @@ model WarrantyMessage {
 /// Motivos de cierre que agrega el equipo (ademas de los fijos). Quedan para
 /// todos; la garantia guarda el TEXTO, asi quitar uno no deja cierres sin nombre.
 model WarrantyResolutionOption {
+  id            String   @id @default(cuid())
+  label         String   @unique
+  createdById   String
+  createdByName String
+  createdAt     DateTime @default(now())
+}
+
+/// Estados del medio que agrega el equipo ("En reparación", "Esperando
+/// repuesto"...), ademas de "En proveedor": no todo se manda al proveedor.
+/// La garantia guarda el TEXTO, asi quitar uno no la deja sin estado.
+model WarrantyStageOption {
   id            String   @id @default(cuid())
   label         String   @unique
   createdById   String

@@ -2,13 +2,14 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { useMutation, useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   CheckCircle2,
   FileText,
   ImagePlus,
   Loader2,
   ReceiptText,
+  ShieldAlert,
   ShieldPlus,
   UserRound,
   Video,
@@ -20,6 +21,7 @@ import {
   WARRANTY_DEVICE_LABEL,
   warrantyAccessorySchema,
   warrantyDeviceTypeSchema,
+  warrantyStatusLabel,
   type MemberSummary,
   type WarrantyAccessory,
   type WarrantyAlegraCatalog,
@@ -27,10 +29,9 @@ import {
   type WarrantyCustomerInvoices,
   type WarrantyDetail,
   type WarrantyDeviceType,
-  type WarrantyFileTag,
   type WarrantyInvoice,
   type WarrantyInvoiceItem,
-  type WarrantyMessage,
+  type WarrantySerialCheck,
   type WarrantySuggestions,
 } from '@smartlogistica/shared';
 
@@ -43,6 +44,7 @@ import { cn } from '@/lib/utils';
 
 import { InvoicePicker } from './invoice-picker';
 import { SelectCombo, type ComboGroup } from './select-combo';
+import { enqueueWarrantyUploads } from './upload-queue';
 import { radicado, todayIso } from './warranty-ui';
 
 /** Tiendas y marcas de la hoja: se ofrecen aunque todavia no haya garantias. */
@@ -215,26 +217,28 @@ function mergeOptions(...lists: string[][]): string[] {
  * "NUEVA GARANTIA" (y editar una existente). Se arranca por la CEDULA: si el
  * cliente existe (Alegra o una garantia anterior) sus datos se llenan solos;
  * con "Traer facturas" se elige el producto facturado y se llenan tienda,
- * equipo, IMEI, compra y proveedor. Todo queda editable.
+ * equipo, IMEI, compra y proveedor. Todo queda editable. Las fotos y videos
+ * suben DESPUES de radicar, por detras (ver upload-queue): no se espera.
  */
 export function WarrantyFormDialog({
   initial,
   onClose,
   onSaved,
+  onOpenWarranty,
 }: {
   initial?: WarrantyDetail;
   onClose: () => void;
   onSaved: (detail: WarrantyDetail) => void;
+  /** Abrir otra garantia (la que ya tiene este equipo). */
+  onOpenWarranty?: (id: string) => void;
 }) {
   const me = useCurrentUser();
+  const qc = useQueryClient();
   const editing = Boolean(initial);
   const [form, setForm] = useState<FormState>(() =>
     initial ? fromDetail(initial) : emptyForm(me?.id ?? ''),
   );
   const [files, setFiles] = useState<PickedFile[]>([]);
-  const [uploading, setUploading] = useState<{ done: number; total: number; pct: number } | null>(
-    null,
-  );
   const [picking, setPicking] = useState(false);
   const [flashed, setFlashed] = useState<Set<FieldKey>>(new Set());
   const fileInput = useRef<HTMLInputElement>(null);
@@ -381,10 +385,31 @@ export function WarrantyFormDialog({
     });
   };
 
+  // === ¿Este IMEI/serial ya tiene garantia? (al escribirlo o elegirlo) ===
+  const serialNow = form.serial.trim().toUpperCase();
+  const serialKey = useDebounced(serialNow, 450);
+  const serialCheck = useQuery({
+    queryKey: ['warranty-serial-check', serialKey, initial?.id ?? null],
+    queryFn: () =>
+      api.get<WarrantySerialCheck>(
+        `/v1/warranties/serial-check?serial=${encodeURIComponent(serialKey)}` +
+          (initial ? `&exclude=${encodeURIComponent(initial.id)}` : ''),
+      ),
+    // Editando sin tocar el serial no hay nada que revisar.
+    enabled:
+      serialKey.replace(/[^A-Z0-9]/g, '').length >= 6 && (!initial || serialKey !== initial.serial),
+    staleTime: 30_000,
+    retry: false,
+  });
+  const dupe =
+    serialCheck.data?.warranty && serialKey === serialNow ? serialCheck.data.warranty : null;
+  const openDupe = dupe?.open ? dupe : null;
+
   // Esc cierra + scroll del fondo bloqueado mientras el dialogo esta abierto.
+  const saving = useRef(false);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !uploading && !picking) onClose();
+      if (e.key === 'Escape' && !saving.current && !picking) onClose();
     };
     document.addEventListener('keydown', onKey);
     const prev = document.body.style.overflow;
@@ -393,7 +418,7 @@ export function WarrantyFormDialog({
       document.removeEventListener('keydown', onKey);
       document.body.style.overflow = prev;
     };
-  }, [onClose, uploading, picking]);
+  }, [onClose, picking]);
 
   // Las vistas previas de las fotos se liberan al cerrar.
   const filesRef = useRef(files);
@@ -406,7 +431,7 @@ export function WarrantyFormDialog({
   );
 
   const missing = requiredMissing(form);
-  const canSubmit = missing.length === 0;
+  const canSubmit = missing.length === 0 && !openDupe;
 
   const save = useMutation({
     mutationFn: async () => {
@@ -431,42 +456,34 @@ export function WarrantyFormDialog({
         assigneeId: form.assigneeId || null,
         supplier: form.supplier.trim() || null,
       };
-      const detail = initial
-        ? await api.patch<WarrantyDetail>(`/v1/warranties/${initial.id}`, body)
-        : await api.post<WarrantyDetail>('/v1/warranties', body);
-
-      // Los archivos de RECEPCION, uno por uno (videos pesados: con progreso).
-      if (files.length > 0) {
-        let done = 0;
-        let failed = 0;
-        for (const f of files) {
-          setUploading({ done, total: files.length, pct: 0 });
-          try {
-            await uploadWarrantyFile(detail.id, f.file, 'recepcion', (pct) =>
-              setUploading({ done, total: files.length, pct }),
-            );
-          } catch {
-            failed++;
-          }
-          done++;
-        }
-        setUploading(null);
-        if (failed > 0) {
-          toast.error(
-            `${failed} archivo${failed === 1 ? '' : 's'} no se pudo subir: súbelo desde la conversación.`,
-          );
-        }
+      saving.current = true;
+      try {
+        return initial
+          ? await api.patch<WarrantyDetail>(`/v1/warranties/${initial.id}`, body)
+          : await api.post<WarrantyDetail>('/v1/warranties', body);
+      } finally {
+        saving.current = false;
       }
-      return detail;
     },
     onSuccess: (detail) => {
+      // Los archivos de RECEPCION suben por detras: la garantia ya quedo
+      // radicada y su conversacion muestra cada uno con su progreso.
+      const pending = editing ? [] : files.map((f) => f.file);
+      enqueueWarrantyUploads(qc, detail, pending, 'recepcion');
       toast.success(
         editing ? 'Garantía actualizada' : `Garantía ${radicado(detail.number)} radicada`,
+        pending.length > 0
+          ? {
+              description: `${pending.length} archivo${pending.length === 1 ? '' : 's'} subiendo: lo ves en la conversación.`,
+            }
+          : undefined,
       );
+      // Las facturas del cliente ya muestran este equipo como "en garantía".
+      void qc.invalidateQueries({ queryKey: ['warranty-invoices'] });
+      void qc.invalidateQueries({ queryKey: ['warranty-serial-check'] });
       onSaved(detail);
     },
     onError: (err) => {
-      setUploading(null);
       toast.error(err instanceof ApiError ? err.message : 'No se pudo guardar la garantía');
     },
   });
@@ -610,7 +627,8 @@ export function WarrantyFormDialog({
               <div
                 className={cn(
                   'flex flex-wrap gap-1.5 rounded-lg transition-shadow duration-300',
-                  flashed.has('deviceType') && 'ring-[3px] ring-accent/25 ring-offset-2 ring-offset-card',
+                  flashed.has('deviceType') &&
+                    'ring-[3px] ring-accent/25 ring-offset-2 ring-offset-card',
                 )}
               >
                 {DEVICE_TYPES.map((t) => (
@@ -639,15 +657,39 @@ export function WarrantyFormDialog({
                     placeholder="iPhone 13 Pro 128GB"
                   />
                 </Field>
-                <div className="sm:col-span-2">
+                <div className="space-y-1.5 sm:col-span-2">
                   <Field label="IMEI / serial" flash={flashed.has('serial')}>
                     <Input
                       value={form.serial}
                       onChange={(e) => set('serial', e.target.value)}
                       placeholder="353501497426528"
-                      className="font-mono"
+                      className={cn('font-mono', openDupe && 'border-amber-500/60')}
                     />
                   </Field>
+                  {dupe ? (
+                    <p
+                      className={cn(
+                        'flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11.5px]',
+                        dupe.open
+                          ? 'font-medium text-amber-700 dark:text-amber-400'
+                          : 'text-muted-foreground',
+                      )}
+                    >
+                      <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+                      {dupe.open
+                        ? `Este equipo ya está en la garantía ${radicado(dupe.number)} (${warrantyStatusLabel(dupe.status)}).`
+                        : `Ya tuvo la garantía ${radicado(dupe.number)} (cerrada).`}
+                      {onOpenWarranty ? (
+                        <button
+                          type="button"
+                          onClick={() => onOpenWarranty(dupe.id)}
+                          className="font-medium underline-offset-2 hover:underline"
+                        >
+                          Abrirla
+                        </button>
+                      ) : null}
+                    </p>
+                  ) : null}
                 </div>
               </div>
             </div>
@@ -853,15 +895,14 @@ export function WarrantyFormDialog({
         {/* Pie */}
         <div className="flex items-center justify-between gap-3 border-t border-border px-4 py-3 md:px-5">
           <p className="min-w-0 text-[11.5px] text-muted-foreground">
-            {uploading ? (
-              <span className="inline-flex items-center gap-1.5">
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                Subiendo {uploading.done + 1} de {uploading.total} · {uploading.pct}%
-              </span>
-            ) : missing.length > 0 ? (
+            {missing.length > 0 ? (
               <span className="line-clamp-2">Falta: {missing.join(', ')}</span>
+            ) : openDupe ? (
+              <span className="line-clamp-2 text-amber-700 dark:text-amber-400">
+                El equipo ya está en la garantía {radicado(openDupe.number)}: síguela allá.
+              </span>
             ) : !editing && files.length > 0 ? (
-              `${files.length} archivo${files.length === 1 ? '' : 's'} de recepción`
+              `${files.length} archivo${files.length === 1 ? '' : 's'} de recepción · suben al radicar`
             ) : (
               'Listo para guardar'
             )}
@@ -878,6 +919,7 @@ export function WarrantyFormDialog({
           document={normalizeDoc(form.customerDocument)}
           onPick={applyInvoice}
           onClose={() => setPicking(false)}
+          onOpenWarranty={onOpenWarranty}
         />
       ) : null}
     </div>,
@@ -989,25 +1031,6 @@ export function fileSize(bytes: number): string {
   return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
-/** Sube un archivo a la conversacion de la garantia con su etiqueta. */
-export function uploadWarrantyFile(
-  warrantyId: string,
-  file: File,
-  tag: WarrantyFileTag | null,
-  onProgress?: (pct: number) => void,
-  caption?: string,
-): Promise<WarrantyMessage> {
-  const fd = new FormData();
-  fd.append('file', file);
-  if (tag) fd.append('tag', tag);
-  if (caption) fd.append('caption', caption);
-  return api.uploadWithProgress<WarrantyMessage>(
-    `/v1/warranties/${warrantyId}/attachments`,
-    fd,
-    onProgress,
-  );
-}
-
 function requiredMissing(f: FormState): string[] {
   const out: string[] = [];
   if (f.customerDocument.trim().length < 3) out.push('documento');
@@ -1085,22 +1108,27 @@ export function TextArea({
 export function Pill({
   active,
   onClick,
+  disabled,
   children,
 }: {
   active: boolean;
   onClick: () => void;
+  disabled?: boolean;
   children: React.ReactNode;
 }) {
   return (
     <button
       type="button"
       onClick={onClick}
+      disabled={disabled}
       aria-pressed={active}
       className={cn(
-        'rounded-full border px-3 py-1.5 text-[12px] font-medium transition-all',
+        'rounded-full border px-3 py-1.5 text-[12px] font-medium transition-all disabled:cursor-default',
         active
           ? 'border-accent bg-accent text-accent-foreground shadow-sm'
-          : 'border-border bg-card text-muted-foreground hover:border-accent/40 hover:text-foreground',
+          : disabled
+            ? 'border-dashed border-border bg-muted/40 text-muted-foreground'
+            : 'border-border bg-card text-muted-foreground hover:border-accent/40 hover:text-foreground',
       )}
     >
       {children}

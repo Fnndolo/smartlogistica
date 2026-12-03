@@ -17,11 +17,13 @@ import {
   createWarrantyMessageSchema,
   createWarrantyResolutionSchema,
   createWarrantySchema,
+  createWarrantyStageSchema,
   listWarrantiesQuerySchema,
   updateWarrantySchema,
   warrantyStatusChangeSchema,
   type CreateWarrantyMessageInput,
   type CreateWarrantyResolutionInput,
+  type CreateWarrantyStageInput,
   type ListWarrantiesQuery,
   type WarrantyAlegraCatalog,
   type WarrantyCustomer,
@@ -31,6 +33,8 @@ import {
   type WarrantyListResponse,
   type WarrantyMessage,
   type WarrantyResolutionOption,
+  type WarrantySerialCheck,
+  type WarrantyStageOption,
   type WarrantySuggestions,
 } from '@smartlogistica/shared';
 import type { z } from 'zod';
@@ -103,7 +107,8 @@ export class WarrantiesController {
   @Post('resolutions')
   @HttpCode(201)
   async addResolution(
-    @Body(new ZodValidationPipe(createWarrantyResolutionSchema)) body: CreateWarrantyResolutionInput,
+    @Body(new ZodValidationPipe(createWarrantyResolutionSchema))
+    body: CreateWarrantyResolutionInput,
     @CurrentUser() user: AuthContext,
   ): Promise<WarrantyResolutionOption> {
     return this.warranties.addResolution(body.label, user);
@@ -116,6 +121,43 @@ export class WarrantiesController {
     @CurrentUser() user: AuthContext,
   ): Promise<void> {
     await this.warranties.removeResolution(optionId, user);
+  }
+
+  /** Estados del medio: "En proveedor" y los que agrego el equipo. */
+  @Get('stages')
+  async stages(): Promise<WarrantyStageOption[]> {
+    return this.warranties.listStages();
+  }
+
+  /** "Agregar estado" ("En reparación"...): queda para todos. */
+  @Post('stages')
+  @HttpCode(201)
+  async addStage(
+    @Body(new ZodValidationPipe(createWarrantyStageSchema)) body: CreateWarrantyStageInput,
+    @CurrentUser() user: AuthContext,
+  ): Promise<WarrantyStageOption> {
+    return this.warranties.addStage(body.label, user);
+  }
+
+  @Delete('stages/:optionId')
+  @HttpCode(204)
+  async removeStage(
+    @Param('optionId') optionId: string,
+    @CurrentUser() user: AuthContext,
+  ): Promise<void> {
+    await this.warranties.removeStage(optionId, user);
+  }
+
+  /** ¿Ese IMEI/serial ya tiene garantia? (al escribirlo en el formulario). */
+  @Get('serial-check')
+  async serialCheck(
+    @Query('serial') serial: string | undefined,
+    @Query('exclude') exclude: string | undefined,
+  ): Promise<WarrantySerialCheck> {
+    return this.warranties.serialCheck(
+      typeof serial === 'string' ? serial.slice(0, 60) : '',
+      typeof exclude === 'string' && exclude ? exclude.slice(0, 40) : undefined,
+    );
   }
 
   @Post()

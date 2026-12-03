@@ -3,13 +3,24 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { usePathname, useSearchParams } from 'next/navigation';
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ChevronLeft, ChevronRight, Paperclip, Search, ShieldPlus, Truck, X } from 'lucide-react';
 import {
-  WARRANTY_STATUS_LABEL,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  Paperclip,
+  Search,
+  ShieldCheck,
+  ShieldPlus,
+  Truck,
+  Wrench,
+  X,
+} from 'lucide-react';
+import {
+  isIntermediateStatus,
   warrantyListFilterSchema,
+  warrantyStatusLabel,
   type WarrantyListFilter,
   type WarrantyListResponse,
-  type WarrantyStatus,
   type WarrantySummary,
 } from '@smartlogistica/shared';
 
@@ -20,27 +31,62 @@ import { cn, replaceUrlParams, titleCaseName } from '@/lib/utils';
 
 import { ClaimChip } from '../orders/claim-chip';
 import { useOrdersStream } from '../orders/use-orders-stream';
+import { UploadTray } from './upload-queue';
 import { WarrantyDrawer } from './warranty-drawer';
 import { WarrantyFormDialog } from './warranty-form';
-import { AgeChip, STATUS_ICON, WarrantyStatusBadge, formatDay, radicado } from './warranty-ui';
+import { AgeChip, WarrantyStatusBadge, formatDay, radicado, statusIcon } from './warranty-ui';
 
 const PAGE_SIZE = 50;
 
-/** Las tarjetas de arriba: cada estado del ciclo (y filtran la lista). */
-const STAGES: { status: WarrantyStatus; sub: string; tint: string }[] = [
-  { status: 'received', sub: 'en la tienda', tint: 'bg-sky-500/10 text-sky-600 dark:text-sky-400' },
+type Counts = WarrantyListResponse['counts'];
+
+/** Las tarjetas de arriba: las tres etapas del ciclo (y filtran la lista). */
+const STAGES: {
+  filter: 'received' | 'in_progress' | 'closed';
+  label: string;
+  sub: string;
+  icon: typeof Clock;
+  tint: string;
+  count: (c: Counts) => number;
+}[] = [
   {
-    status: 'at_supplier',
-    sub: 'por fuera',
-    tint: 'bg-amber-500/12 text-amber-600 dark:text-amber-400',
+    filter: 'received',
+    label: 'Recibidas',
+    sub: 'en la tienda',
+    icon: Clock,
+    tint: 'bg-sky-500/10 text-sky-600 dark:text-sky-400',
+    count: (c) => c.received,
   },
-  { status: 'closed', sub: 'resueltas', tint: 'bg-muted text-muted-foreground' },
+  {
+    filter: 'in_progress',
+    label: 'En proceso',
+    sub: 'proveedor, reparación…',
+    icon: Wrench,
+    tint: 'bg-amber-500/12 text-amber-600 dark:text-amber-400',
+    count: (c) => c.inProgress,
+  },
+  {
+    filter: 'closed',
+    label: 'Cerradas',
+    sub: 'resueltas',
+    icon: ShieldCheck,
+    tint: 'bg-muted text-muted-foreground',
+    count: (c) => c.closed,
+  },
 ];
 
 const FILTERS: { id: WarrantyListFilter; label: string }[] = [
   { id: 'open', label: 'En trámite' },
   { id: 'all', label: 'Todas' },
 ];
+
+/** Nombre del filtro activo (para la miga de pan). */
+function filterLabel(status: WarrantyListFilter): string {
+  if (status === 'open') return 'En trámite';
+  if (status === 'all') return 'Todas';
+  if (status === 'in_progress') return 'En proceso';
+  return warrantyStatusLabel(status);
+}
 
 /**
  * GARANTIAS: la hoja de calculo hecha vista. Arriba el pulso por estado (que
@@ -102,8 +148,14 @@ export function WarrantiesClient() {
 
   const items = data?.items ?? [];
   const counts = data?.counts;
-  const openCount = counts ? counts.received + counts.at_supplier : null;
+  const openCount = counts ? counts.received + counts.inProgress : null;
   const totalPages = data?.totalPages ?? 1;
+
+  // Los estados del medio con garantias (y el filtrado, aunque se haya quedado en 0).
+  const stageChips = counts ? [...counts.stages] : [];
+  if (isIntermediateStatus(status) && !stageChips.some((s) => s.value === status)) {
+    stageChips.push({ value: status, label: warrantyStatusLabel(status), count: 0 });
+  }
 
   return (
     <div className="space-y-5">
@@ -116,13 +168,7 @@ export function WarrantiesClient() {
         <nav className="relative mb-1.5 flex items-center gap-1.5 text-[11.5px] text-muted-foreground">
           <span className="font-medium">Garantías</span>
           <span aria-hidden>·</span>
-          <span>
-            {status === 'open'
-              ? 'En trámite'
-              : status === 'all'
-                ? 'Todas'
-                : WARRANTY_STATUS_LABEL[status as WarrantyStatus]}
-          </span>
+          <span>{filterLabel(status)}</span>
         </nav>
         <div className="relative flex flex-wrap items-center gap-3">
           <h1 className="text-[19px] font-semibold leading-tight tracking-[-0.02em]">Garantías</h1>
@@ -140,17 +186,21 @@ export function WarrantiesClient() {
         </div>
       </div>
 
-      {/* Pulso por estado (filtra) */}
+      {/* Pulso por etapa (filtra) */}
       <div className="grid grid-cols-3 gap-2 md:gap-3">
         {STAGES.map((s) => {
-          const Icon = STATUS_ICON[s.status];
-          const active = status === s.status;
-          const v = counts ? counts[s.status] : null;
+          const Icon = s.icon;
+          // "En proceso" queda marcada tambien con uno de sus estados filtrado.
+          const active =
+            status === s.filter || (s.filter === 'in_progress' && isIntermediateStatus(status));
+          const v = counts ? s.count(counts) : null;
           return (
             <button
-              key={s.status}
+              key={s.filter}
               type="button"
-              onClick={() => setParams({ estado: active ? null : s.status, page: null })}
+              onClick={() =>
+                setParams({ estado: status === s.filter ? null : s.filter, page: null })
+              }
               className={cn(
                 'shadow-card flex flex-col items-center gap-1.5 rounded-xl border bg-card px-3 py-3 text-center transition-all hover:-translate-y-px hover:shadow-float',
                 active ? 'border-accent ring-2 ring-accent/20' : 'border-border',
@@ -160,7 +210,7 @@ export function WarrantiesClient() {
                 <span className={cn('flex h-6 w-6 items-center justify-center rounded-md', s.tint)}>
                   <Icon className="h-3.5 w-3.5" />
                 </span>
-                {WARRANTY_STATUS_LABEL[s.status]}
+                {s.label}
               </div>
               {v === null ? (
                 <div className="h-7 w-10 animate-pulse rounded bg-muted" />
@@ -169,11 +219,47 @@ export function WarrantiesClient() {
                   {v}
                 </div>
               )}
-              <div className="text-[11.5px] text-muted-foreground">{s.sub}</div>
+              <div className="hidden text-[11.5px] text-muted-foreground sm:block">{s.sub}</div>
             </button>
           );
         })}
       </div>
+
+      {/* Cada estado del medio con cuantas tiene: filtra la lista */}
+      {stageChips.length > 0 ? (
+        <div className="-mt-1.5 flex flex-wrap items-center gap-1.5">
+          <span className="mr-0.5 text-[11.5px] text-muted-foreground">En proceso:</span>
+          {stageChips.map((s) => {
+            const active = status === s.value;
+            const Icon = statusIcon(s.value);
+            return (
+              <button
+                key={s.value}
+                type="button"
+                aria-pressed={active}
+                onClick={() => setParams({ estado: active ? 'in_progress' : s.value, page: null })}
+                className={cn(
+                  'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[12px] font-medium transition-colors',
+                  active
+                    ? 'border-accent bg-accent text-accent-foreground'
+                    : 'border-border bg-card text-muted-foreground hover:border-accent/40 hover:text-foreground',
+                )}
+              >
+                <Icon className="h-3.5 w-3.5" />
+                {s.label}
+                <span
+                  className={cn(
+                    'font-mono text-[11px] tabular-nums',
+                    active ? 'text-accent-foreground/80' : 'text-foreground/70',
+                  )}
+                >
+                  {s.count}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
 
       {/* Filtros + busqueda */}
       <div className="flex flex-wrap items-center gap-2">
@@ -279,9 +365,15 @@ export function WarrantiesClient() {
             void qc.invalidateQueries({ queryKey: ['warranty-suggestions'] });
             setParams({ g: detail.id });
           }}
+          onOpenWarranty={(id) => {
+            setCreating(false);
+            setParams({ g: id });
+          }}
         />
       ) : null}
       {openId ? <WarrantyDrawer id={openId} onClose={() => setParams({ g: null })} /> : null}
+      {/* Archivos subiendo por detras: el aviso, solo con el panel cerrado. */}
+      {!openId ? <UploadTray onOpen={(id) => setParams({ g: id })} /> : null}
     </div>
   );
 }
