@@ -448,6 +448,8 @@ function StatusDialog({
         old.some((o) => o.value === opt.value) ? old : [...old, opt],
       );
       if (opt.value !== from) setTo(opt.value);
+      // El chip del filtro aparece en la lista (aunque aun este en 0).
+      void qc.invalidateQueries({ queryKey: ['warranties'] });
     },
     onError: (err) =>
       toast.error(err instanceof ApiError ? err.message : 'No se pudo agregar el estado'),
@@ -460,6 +462,7 @@ function StatusDialog({
         old.filter((o) => o.id !== opt.id),
       );
       if (to === opt.value) setTo(null);
+      void qc.invalidateQueries({ queryKey: ['warranties'] });
       toast.success(`Se quitó «${opt.label}» (las garantías que están ahí lo conservan)`);
     },
     onError: (err) =>

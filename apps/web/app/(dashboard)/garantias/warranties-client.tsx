@@ -151,7 +151,8 @@ export function WarrantiesClient() {
   const openCount = counts ? counts.received + counts.inProgress : null;
   const totalPages = data?.totalPages ?? 1;
 
-  // Los estados del medio con garantias (y el filtrado, aunque se haya quedado en 0).
+  // Todos los estados del medio (los creados salen aunque esten en 0) y el
+  // filtrado aunque ya no exista (alguien lo quito con la URL abierta).
   const stageChips = counts ? [...counts.stages] : [];
   if (isIntermediateStatus(status) && !stageChips.some((s) => s.value === status)) {
     stageChips.push({ value: status, label: warrantyStatusLabel(status), count: 0 });
@@ -242,7 +243,9 @@ export function WarrantiesClient() {
                   'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[12px] font-medium transition-colors',
                   active
                     ? 'border-accent bg-accent text-accent-foreground'
-                    : 'border-border bg-card text-muted-foreground hover:border-accent/40 hover:text-foreground',
+                    : s.count === 0
+                      ? 'border-dashed border-border bg-transparent text-muted-foreground/80 hover:border-accent/40 hover:text-foreground'
+                      : 'border-border bg-card text-muted-foreground hover:border-accent/40 hover:text-foreground',
                 )}
               >
                 <Icon className="h-3.5 w-3.5" />
@@ -250,7 +253,11 @@ export function WarrantiesClient() {
                 <span
                   className={cn(
                     'font-mono text-[11px] tabular-nums',
-                    active ? 'text-accent-foreground/80' : 'text-foreground/70',
+                    active
+                      ? 'text-accent-foreground/80'
+                      : s.count === 0
+                        ? 'text-muted-foreground/70'
+                        : 'text-foreground/70',
                   )}
                 >
                   {s.count}
