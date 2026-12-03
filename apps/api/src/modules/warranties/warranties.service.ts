@@ -253,7 +253,9 @@ export class WarrantiesService {
     }
     // "En proveedor" primero, luego los agregados en su orden y al final los
     // que ya no estan en la lista (se quitaron pero alguna garantia sigue ahi).
+    // Todos salen aunque esten en 0: lo que el equipo crea se puede filtrar ya.
     const order = ['at_supplier', ...stageOptions.map((o) => o.label)];
+    for (const s of order) if (!byStage.has(s)) byStage.set(s, 0);
     const rank = (s: string) => (order.includes(s) ? order.indexOf(s) : order.length);
     const stages = [...byStage.entries()]
       .sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b, 'es'))
