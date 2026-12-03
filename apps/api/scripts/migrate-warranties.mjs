@@ -1,8 +1,9 @@
 /**
  * Migracion aditiva: GARANTIAS (reemplazan la hoja de calculo "GARANTIAS").
  * Tablas "Warranty", "WarrantyMessage" (conversacion + archivos),
- * "WarrantyEvent" (linea de tiempo) y "WarrantyResolutionOption" (motivos de
- * cierre agregados por el equipo). Idempotente: se puede correr varias veces.
+ * "WarrantyEvent" (linea de tiempo), "WarrantyResolutionOption" (motivos de
+ * cierre agregados por el equipo) y "WarrantyStageOption" (estados del medio
+ * agregados por el equipo). Idempotente: se puede correr varias veces.
  *
  * Correr desde apps/api:  node --env-file=.env.local scripts/migrate-warranties.mjs
  * En un servicio de Railway (sin .env.local): node scripts/migrate-warranties.mjs
@@ -137,6 +138,17 @@ CREATE TABLE IF NOT EXISTS "WarrantyResolutionOption" (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS "WarrantyResolutionOption_label_key" ON "WarrantyResolutionOption"("label");
 
+-- Estados del medio que agrega el equipo (ademas de "En proveedor").
+CREATE TABLE IF NOT EXISTS "WarrantyStageOption" (
+  "id" TEXT NOT NULL,
+  "label" TEXT NOT NULL,
+  "createdById" TEXT NOT NULL,
+  "createdByName" TEXT NOT NULL,
+  "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT "WarrantyStageOption_pkey" PRIMARY KEY ("id")
+);
+CREATE UNIQUE INDEX IF NOT EXISTS "WarrantyStageOption_label_key" ON "WarrantyStageOption"("label");
+
 -- "Lista para entregar" se retiro (repetia lo de cerrar): las que quedaron ahi
 -- ya tenian su motivo, asi que pasan a cerradas.
 UPDATE "Warranty"
@@ -146,7 +158,13 @@ UPDATE "Warranty"
  WHERE "status" = 'ready';
 `;
 
-const TABLES = ['Warranty', 'WarrantyMessage', 'WarrantyEvent', 'WarrantyResolutionOption'];
+const TABLES = [
+  'Warranty',
+  'WarrantyMessage',
+  'WarrantyEvent',
+  'WarrantyResolutionOption',
+  'WarrantyStageOption',
+];
 
 async function main() {
   const controlUrl = strip(process.env.CONTROL_PLANE_DATABASE_URL);

@@ -36,6 +36,12 @@ const nextConfig: NextConfig = {
     // un dia lento tarda mas: el corte daba error en pantalla aunque el API
     // siguiera y la factura saliera (y el reintento la duplicaba).
     proxyTimeout: 120_000,
+    // El proxy /v1 reenvia una COPIA del cuerpo, y esa copia tiene tope (10 MB
+    // por defecto) aunque el middleware no corra: un video de 69 MB llegaba
+    // al API con 10 MB, el API esperaba el resto y a los 120 s el proxy cortaba
+    // ("Request body exceeded 10MB" en los logs del web). El tope del API por
+    // archivo es 150 MB.
+    middlewareClientMaxBodySize: '160mb',
   },
   transpilePackages: ['@smartlogistica/shared'],
   async headers() {

@@ -21,6 +21,7 @@ import {
   AlegraMirrorService,
   cleanProviderName,
 } from '../marketplaces/alegra/alegra-mirror.service';
+import { toWarrantyRef } from './warranties.service';
 import {
   cleanItemName,
   detectBrand,
@@ -94,6 +95,47 @@ export function cleanCity(value: string | null | undefined): string | null {
     .replace(/\s+D\.?\s?C\.?$/, '')
     .trim();
   return v.length >= 2 ? v : null;
+}
+
+/** IMEI y serial de una linea de factura, como se guardan en la garantia (mayusculas). */
+function itemIds(item: Pick<WarrantyInvoiceItem, 'serial' | 'imeis'>): string[] {
+  const out = new Set<string>();
+  if (item.serial) out.add(item.serial.trim().toUpperCase());
+  for (const imei of item.imeis) out.add(imei.trim().toUpperCase());
+  return [...out].filter(Boolean);
+}
+
+const sameText = (a: string | null | undefined, b: string | null | undefined): boolean =>
+  (a ?? '').replace(/\s+/g, ' ').trim().toUpperCase() ===
+  (b ?? '').replace(/\s+/g, ' ').trim().toUpperCase();
+
+interface WarrantyMatchRow {
+  id: string;
+  number: number;
+  status: string;
+  serial: string;
+  invoiceNumber: string | null;
+  model: string;
+}
+
+/**
+ * La garantia de un producto facturado. Si la linea trae IMEI o serial se
+ * compara SOLO por eso (una factura con dos equipos iguales no marca los
+ * dos); si no trae, por numero de factura y referencia. Gana la abierta; si
+ * no hay, la mas reciente. `rows` viene de la mas nueva a la mas vieja.
+ */
+export function matchWarranty<T extends WarrantyMatchRow>(
+  rows: T[],
+  invoiceNumber: string,
+  item: Pick<WarrantyInvoiceItem, 'serial' | 'imeis' | 'model'>,
+): T | null {
+  const ids = new Set(itemIds(item));
+  const matches = rows.filter((r) =>
+    ids.size > 0
+      ? ids.has(r.serial.trim().toUpperCase())
+      : sameText(r.invoiceNumber, invoiceNumber) && sameText(r.model, item.model),
+  );
+  return matches.find((r) => r.status !== 'closed') ?? matches[0] ?? null;
 }
 
 function filled(c: WarrantyCustomer): number {
@@ -260,7 +302,7 @@ export class WarrantyLookupService {
     const invoices = all
       .map((x) => x.invoice)
       .sort((a, b) => b.date.localeCompare(a.date) || b.number.localeCompare(a.number));
-    await this.attachSuppliers(invoices);
+    await Promise.all([this.attachSuppliers(invoices), this.attachWarranties(invoices)]);
 
     // Sin contacto pero con facturas: el nombre y la ciudad que trae la factura.
     let finalCustomer = customer;
@@ -307,6 +349,7 @@ export class WarrantyLookupService {
           deviceType: detectDeviceType(name, imeis.length > 0),
           supplier: null,
           supplierBillDate: null,
+          warranty: null,
         };
       }),
     };
@@ -328,6 +371,44 @@ export class WarrantyLookupService {
         if (!hit) continue;
         it.supplier = cleanProviderName(hit.providerName);
         it.supplierBillDate = hit.billDate ? hit.billDate.toISOString().slice(0, 10) : null;
+      }
+    }
+  }
+
+  /**
+   * Marca los productos que YA tienen garantia (para no radicar dos veces el
+   * mismo equipo). Ver matchWarranty.
+   */
+  private async attachWarranties(invoices: WarrantyInvoice[]): Promise<void> {
+    const ids = new Set<string>();
+    for (const inv of invoices) {
+      for (const it of inv.items) for (const id of itemIds(it)) ids.add(id);
+    }
+    const numbers = [...new Set(invoices.map((inv) => inv.number.toUpperCase()))];
+    if (ids.size === 0 && numbers.length === 0) return;
+    const { prisma } = getTenantContext();
+    const rows = await prisma.warranty.findMany({
+      where: {
+        OR: [
+          ...(ids.size > 0 ? [{ serial: { in: [...ids] } }] : []),
+          ...(numbers.length > 0 ? [{ invoiceNumber: { in: numbers } }] : []),
+        ],
+      },
+      orderBy: { createdAt: 'desc' },
+      select: {
+        id: true,
+        number: true,
+        status: true,
+        serial: true,
+        invoiceNumber: true,
+        model: true,
+      },
+    });
+    if (rows.length === 0) return;
+    for (const inv of invoices) {
+      for (const it of inv.items) {
+        const hit = matchWarranty(rows, inv.number, it);
+        it.warranty = hit ? toWarrantyRef(hit) : null;
       }
     }
   }

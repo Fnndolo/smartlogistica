@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   Logger,
@@ -9,21 +10,25 @@ import { randomUUID } from 'node:crypto';
 import {
   WARRANTY_RESOLUTION_LABEL,
   WARRANTY_STATUS_LABEL,
-  WARRANTY_TRANSITIONS,
   warrantyBuiltinResolutionSchema,
+  warrantyBuiltinStatusSchema,
+  warrantyCanMove,
   warrantyFileTagSchema,
   warrantyResolutionLabel,
-  warrantyStatusSchema,
+  warrantyStatusLabel,
   type ListWarrantiesQuery,
   type WarrantyBuiltinResolution,
+  type WarrantyBuiltinStatus,
   type WarrantyDetail,
   type WarrantyEvent as WarrantyEventDto,
   type WarrantyFileTag,
   type WarrantyInput,
   type WarrantyListResponse,
   type WarrantyMessage as WarrantyMessageDto,
+  type WarrantyRef,
   type WarrantyResolutionOption,
-  type WarrantyStatus,
+  type WarrantySerialCheck,
+  type WarrantyStageOption,
   type WarrantySuggestions,
   type WarrantySummary,
 } from '@smartlogistica/shared';
@@ -115,6 +120,38 @@ function slugForKey(fileName: string): string {
   );
 }
 
+/** Para comparar nombres sin mayusculas, tildes ni espacios de mas. */
+function fold(value: string): string {
+  return value.normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/\s+/g, ' ').toLowerCase().trim();
+}
+
+/**
+ * Nombres que no pueden ser un estado agregado: chocan con los filtros de la
+ * lista ("open", "En trámite"...) o con los pasos fijos del ciclo.
+ */
+const RESERVED_STAGE_NAMES = new Set(
+  ['open', 'all', 'in_progress', 'ready', 'en tramite', 'todas', 'en proceso'].map(fold),
+);
+
+/** "#0198": el radicado con 4 digitos, como en la lista. */
+function radicado(n: number): string {
+  return `#${String(n).padStart(4, '0')}`;
+}
+
+/**
+ * Un IMEI o serial de verdad (no "N/A" ni "000"): al menos 6 letras/numeros y
+ * algun digito. Solo esos se cuidan de no quedar en dos garantias abiertas.
+ */
+export function looksLikeDeviceId(serial: string): boolean {
+  const s = serial.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  return s.length >= 6 && /\d/.test(s) && !/^(\w)\1+$/.test(s);
+}
+
+/** Referencia corta a una garantia (para avisar que el equipo ya tiene una). */
+export function toWarrantyRef(r: { id: string; number: number; status: string }): WarrantyRef {
+  return { id: r.id, number: r.number, status: r.status, open: r.status !== 'closed' };
+}
+
 /** Content-Disposition `inline` con el nombre original (acentos incluidos). */
 function contentDisposition(fileName: string): string {
   const ascii = fileName
@@ -163,12 +200,16 @@ export class WarrantiesService {
       ];
     }
 
+    // 'open' = no cerradas; 'in_progress' = en un estado del medio; si no, el
+    // estado puntual (clave fija o el nombre de uno agregado).
     const statusWhere: Prisma.WarrantyWhereInput =
       query.status === 'open'
         ? { status: { not: 'closed' } }
         : query.status === 'all'
           ? {}
-          : { status: query.status };
+          : query.status === 'in_progress'
+            ? { status: { notIn: ['received', 'closed'] } }
+            : { status: query.status };
     const where: Prisma.WarrantyWhereInput = { ...base, ...statusWhere };
 
     // Las abiertas, de la MAS VIEJA a la mas nueva: la que lleva mas dias es la
@@ -181,7 +222,7 @@ export class WarrantiesService {
           : [{ receivedAt: 'asc' }, { number: 'asc' }];
 
     const skip = (query.page - 1) * query.limit;
-    const [rows, total, grouped] = await Promise.all([
+    const [rows, total, grouped, stageOptions] = await Promise.all([
       prisma.warranty.findMany({
         where,
         orderBy,
@@ -191,23 +232,39 @@ export class WarrantiesService {
       }),
       prisma.warranty.count({ where }),
       prisma.warranty.groupBy({ by: ['status'], where: base, _count: { _all: true } }),
+      prisma.warrantyStageOption.findMany({
+        orderBy: { createdAt: 'asc' },
+        select: { label: true },
+      }),
     ]);
 
-    const counts: Record<WarrantyStatus, number> = {
-      received: 0,
-      at_supplier: 0,
-      closed: 0,
-    };
+    let received = 0;
+    let closed = 0;
+    let inProgress = 0;
+    const byStage = new Map<string, number>();
     for (const g of grouped) {
-      if (g.status in counts) counts[g.status as WarrantyStatus] = g._count._all;
+      const n = g._count._all;
+      if (g.status === 'received') received += n;
+      else if (g.status === 'closed') closed += n;
+      else {
+        inProgress += n;
+        byStage.set(g.status, (byStage.get(g.status) ?? 0) + n);
+      }
     }
+    // "En proveedor" primero, luego los agregados en su orden y al final los
+    // que ya no estan en la lista (se quitaron pero alguna garantia sigue ahi).
+    const order = ['at_supplier', ...stageOptions.map((o) => o.label)];
+    const rank = (s: string) => (order.includes(s) ? order.indexOf(s) : order.length);
+    const stages = [...byStage.entries()]
+      .sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b, 'es'))
+      .map(([value, count]) => ({ value, label: warrantyStatusLabel(value), count }));
 
     return {
       items: rows.map((r) => this.toSummary(r, r._count.messages)),
       total,
       page: query.page,
       totalPages: Math.max(1, Math.ceil(total / query.limit)),
-      counts,
+      counts: { received, inProgress, closed, stages },
     };
   }
 
@@ -251,6 +308,7 @@ export class WarrantiesService {
 
   async create(input: WarrantyInput, auth: AuthContext): Promise<WarrantyDetail> {
     const { prisma } = getTenantContext();
+    await this.assertNoOpenWarranty(input.serial);
     const assignee = await this.resolveAssignee(input.assigneeId ?? auth.userId, auth);
 
     // RADICADO consecutivo a partir del MAYOR (no del conteo: si algun dia se
@@ -327,6 +385,9 @@ export class WarrantiesService {
     const { prisma } = getTenantContext();
     const current = await prisma.warranty.findUnique({ where: { id } });
     if (!current) throw new NotFoundException('Garantía no encontrada');
+    if (input.serial && input.serial.trim().toUpperCase() !== current.serial) {
+      await this.assertNoOpenWarranty(input.serial, id);
+    }
 
     const data: Prisma.WarrantyUpdateInput = {};
     const changes: Record<string, [unknown, unknown]> = {};
@@ -390,13 +451,14 @@ export class WarrantiesService {
 
   /**
    * Mueve la garantia en su ciclo. Cada destino pide lo suyo: el proveedor al
-   * enviarla, el motivo y la nota al cerrarla, y el por que al volver del
-   * proveedor sin resolver o al reabrirla.
+   * enviarla, el motivo y la nota al cerrarla, el por que al volver a la
+   * tienda o al reabrirla; a un estado agregado ("En reparación") la nota es
+   * opcional.
    */
   async changeStatus(
     id: string,
     input: {
-      to: WarrantyStatus;
+      to: string;
       supplier: string | null;
       supplierSentAt: string | null;
       resolution: string | null;
@@ -407,25 +469,22 @@ export class WarrantiesService {
     const { prisma } = getTenantContext();
     const current = await prisma.warranty.findUnique({ where: { id } });
     if (!current) throw new NotFoundException('Garantía no encontrada');
-    const parsedFrom = warrantyStatusSchema.safeParse(current.status);
-    if (!parsedFrom.success) {
-      throw new BadRequestException('Esta garantía tiene un estado que ya no existe.');
-    }
-    const from = parsedFrom.data;
-    const to = input.to;
+    const from = current.status;
+    const to = await this.resolveStatus(input.to);
 
-    if (from === to)
+    if (from === to) {
+      throw new BadRequestException(`La garantía ya está en «${warrantyStatusLabel(to)}».`);
+    }
+    if (!warrantyCanMove(from, to)) {
       throw new BadRequestException(
-        `La garantía ya está ${WARRANTY_STATUS_LABEL[to].toLowerCase()}.`,
-      );
-    if (!WARRANTY_TRANSITIONS[from]?.includes(to)) {
-      throw new BadRequestException(
-        `No se puede pasar de «${WARRANTY_STATUS_LABEL[from]}» a «${WARRANTY_STATUS_LABEL[to]}».`,
+        `No se puede pasar de «${warrantyStatusLabel(from)}» a «${warrantyStatusLabel(to)}».`,
       );
     }
     if (from === 'closed' && !isAdmin(auth)) {
       throw new ForbiddenException('Solo un administrador puede reabrir una garantía cerrada.');
     }
+    // Reabrir: el equipo no puede quedar en dos garantias abiertas.
+    if (from === 'closed') await this.assertNoOpenWarranty(current.serial, id);
 
     const data: Prisma.WarrantyUpdateInput = { status: to };
     let message: string;
@@ -445,8 +504,8 @@ export class WarrantiesService {
       data.closureNote = input.note;
       data.closedAt = new Date();
       message = `Cerrada · ${warrantyResolutionLabel(resolution)}.`;
-    } else {
-      // Volvio del proveedor sin resolver (o se reabre): el por que es obligatorio.
+    } else if (to === 'received') {
+      // Volvio a la tienda sin resolver (o se reabre): el por que es obligatorio.
       if (!input.note) throw new BadRequestException('Escribe el motivo del cambio.');
       if (from === 'closed') {
         data.closedAt = null;
@@ -456,7 +515,12 @@ export class WarrantiesService {
       message =
         from === 'closed'
           ? `Reabierta por ${displayName(auth)}.`
-          : `Regresó del proveedor sin resolver.`;
+          : from === 'at_supplier'
+            ? 'Regresó del proveedor sin resolver.'
+            : `Volvió a Recibida (estaba en «${warrantyStatusLabel(from)}»).`;
+    } else {
+      // Un estado que agrego el equipo: la nota cuenta que se le esta haciendo.
+      message = `Pasó a «${to}».`;
     }
 
     await prisma.warranty.update({ where: { id }, data });
@@ -555,18 +619,143 @@ export class WarrantiesService {
   private builtinFor(value: string): WarrantyBuiltinResolution | null {
     const parsed = warrantyBuiltinResolutionSchema.safeParse(value);
     if (parsed.success) return parsed.data;
-    const fold = (s: string) =>
-      s
-        .normalize('NFD')
-        .replace(/[̀-ͯ]/g, '')
-        .toLowerCase()
-        .trim();
     const target = fold(value);
     return (
       warrantyBuiltinResolutionSchema.options.find(
         (k) => fold(WARRANTY_RESOLUTION_LABEL[k]) === target,
       ) ?? null
     );
+  }
+
+  // === Estados del medio (ademas de "En proveedor") ===
+
+  /** "En proveedor" primero y despues los que agrego el equipo, en su orden. */
+  async listStages(): Promise<WarrantyStageOption[]> {
+    const { prisma } = getTenantContext();
+    const custom = await prisma.warrantyStageOption.findMany({ orderBy: { createdAt: 'asc' } });
+    return [
+      { value: 'at_supplier', label: WARRANTY_STATUS_LABEL.at_supplier, id: null },
+      ...custom.map((c) => ({ value: c.label, label: c.label, id: c.id })),
+    ];
+  }
+
+  /**
+   * Agrega un estado para todos ("En reparación"). Si ya existe (sin importar
+   * mayusculas o tildes), devuelve ese; los pasos fijos no se repiten.
+   */
+  async addStage(labelRaw: string, auth: AuthContext): Promise<WarrantyStageOption> {
+    const { prisma } = getTenantContext();
+    const label = labelRaw.replace(/\s+/g, ' ').trim();
+    const builtin = this.builtinStatusFor(label);
+    if (builtin === 'at_supplier') {
+      return { value: 'at_supplier', label: WARRANTY_STATUS_LABEL.at_supplier, id: null };
+    }
+    if (builtin) {
+      throw new BadRequestException(
+        `«${WARRANTY_STATUS_LABEL[builtin]}» ya es un paso fijo del ciclo.`,
+      );
+    }
+    if (RESERVED_STAGE_NAMES.has(fold(label))) {
+      throw new BadRequestException(`«${label}» no se puede usar como estado: elige otro nombre.`);
+    }
+
+    const existing = await this.findStageOption(label);
+    if (existing) return { value: existing.label, label: existing.label, id: existing.id };
+    try {
+      const created = await prisma.warrantyStageOption.create({
+        data: { label, createdById: auth.userId, createdByName: displayName(auth) },
+      });
+      return { value: created.label, label: created.label, id: created.id };
+    } catch (err) {
+      // Dos personas lo agregaron a la vez: gana el primero.
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+        const row = await this.findStageOption(label);
+        if (row) return { value: row.label, label: row.label, id: row.id };
+      }
+      throw err;
+    }
+  }
+
+  /** Quita un estado agregado (las garantias que estan ahi conservan su texto). */
+  async removeStage(optionId: string, auth: AuthContext): Promise<void> {
+    if (!isAdmin(auth)) {
+      throw new ForbiddenException('Solo un administrador puede quitar estados.');
+    }
+    const { prisma } = getTenantContext();
+    await prisma.warrantyStageOption.deleteMany({ where: { id: optionId } });
+  }
+
+  /** El estado a guardar: la clave de uno fijo o el nombre exacto de uno agregado. */
+  private async resolveStatus(value: string): Promise<string> {
+    const v = value.replace(/\s+/g, ' ').trim();
+    const builtin = this.builtinStatusFor(v);
+    if (builtin) return builtin;
+    const option = await this.findStageOption(v);
+    if (!option) throw new BadRequestException(`El estado «${v}» no existe: agrégalo primero.`);
+    return option.label;
+  }
+
+  /** Clave de un estado fijo a partir de su clave o de su nombre ("En proveedor"). */
+  private builtinStatusFor(value: string): WarrantyBuiltinStatus | null {
+    const parsed = warrantyBuiltinStatusSchema.safeParse(value);
+    if (parsed.success) return parsed.data;
+    const target = fold(value);
+    return (
+      warrantyBuiltinStatusSchema.options.find((k) => fold(WARRANTY_STATUS_LABEL[k]) === target) ??
+      null
+    );
+  }
+
+  /** El estado agregado con ese nombre, sin importar mayusculas ni tildes. */
+  private async findStageOption(label: string) {
+    const { prisma } = getTenantContext();
+    const exact = await prisma.warrantyStageOption.findFirst({
+      where: { label: { equals: label, mode: 'insensitive' } },
+    });
+    if (exact) return exact;
+    const target = fold(label);
+    const all = await prisma.warrantyStageOption.findMany();
+    return all.find((o) => fold(o.label) === target) ?? null;
+  }
+
+  // === Garantias repetidas ===
+
+  /**
+   * ¿Ese IMEI/serial ya tiene garantia? La abierta si hay (no se puede radicar
+   * otra); si no, la ultima cerrada (se puede, pero conviene saberlo).
+   */
+  async serialCheck(serialRaw: string, exceptId?: string): Promise<WarrantySerialCheck> {
+    const serial = serialRaw.trim().toUpperCase();
+    if (!looksLikeDeviceId(serial)) return { warranty: null };
+    const { prisma } = getTenantContext();
+    const rows = await prisma.warranty.findMany({
+      where: { serial, ...(exceptId ? { id: { not: exceptId } } : {}) },
+      orderBy: { createdAt: 'desc' },
+      take: 10,
+      select: { id: true, number: true, status: true },
+    });
+    const pick = rows.find((r) => r.status !== 'closed') ?? rows[0];
+    return { warranty: pick ? toWarrantyRef(pick) : null };
+  }
+
+  /** Un equipo no puede estar en dos garantias abiertas a la vez. */
+  private async assertNoOpenWarranty(serialRaw: string, exceptId?: string): Promise<void> {
+    const serial = serialRaw.trim().toUpperCase();
+    if (!looksLikeDeviceId(serial)) return;
+    const { prisma } = getTenantContext();
+    const open = await prisma.warranty.findFirst({
+      where: {
+        serial,
+        status: { not: 'closed' },
+        ...(exceptId ? { id: { not: exceptId } } : {}),
+      },
+      select: { number: true, status: true },
+    });
+    if (open) {
+      throw new ConflictException(
+        `Ese equipo ya está en la garantía ${radicado(open.number)} (${warrantyStatusLabel(open.status)}), que sigue abierta.`,
+      );
+    }
   }
 
   // === Conversacion ===
@@ -688,7 +877,7 @@ export class WarrantiesService {
     return {
       id: r.id,
       number: r.number,
-      status: r.status as WarrantyStatus,
+      status: r.status,
       resolution: r.resolution ?? null,
       receivedAt: dateOnlyFromDb(r.receivedAt) ?? '',
       store: r.store,

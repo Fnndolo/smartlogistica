@@ -1,29 +1,30 @@
 'use client';
 
-import { Check, Clock, ShieldCheck, Truck } from 'lucide-react';
+import { Check, Clock, ShieldCheck, Truck, Wrench } from 'lucide-react';
 import {
-  WARRANTY_STATUS_LABEL,
-  WARRANTY_STATUS_ORDER,
+  isIntermediateStatus,
   warrantyResolutionLabel,
+  warrantyStatusLabel,
   type WarrantyEvent,
-  type WarrantyStatus,
 } from '@smartlogistica/shared';
 
 import { Badge } from '@/components/ui/badge';
 import { cn } from '@/lib/utils';
 
-/** Color de cada estado: azul recien llega, ambar afuera, gris cerrado. */
-const STATUS_VARIANT: Record<WarrantyStatus, 'info' | 'warning' | 'secondary'> = {
-  received: 'info',
-  at_supplier: 'warning',
-  closed: 'secondary',
-};
+/**
+ * Icono de cada estado: reloj recien llega, camion en el proveedor, llave en
+ * los que agrega el equipo (reparacion, repuesto...), escudo cerrada.
+ */
+export function statusIcon(status: string): typeof Clock {
+  if (status === 'received') return Clock;
+  if (status === 'at_supplier') return Truck;
+  if (status === 'closed') return ShieldCheck;
+  return Wrench;
+}
 
-export const STATUS_ICON: Record<WarrantyStatus, typeof Clock> = {
-  received: Clock,
-  at_supplier: Truck,
-  closed: ShieldCheck,
-};
+/** Violeta: los estados que agrega el equipo (azul recibida, ambar proveedor). */
+export const CUSTOM_STAGE_TONE =
+  'border-violet-500/30 bg-violet-500/10 text-violet-700 dark:text-violet-400';
 
 /**
  * Estado de la garantia. Cerrada dice su MOTIVO (reparada, cambio, uno
@@ -34,7 +35,7 @@ export function WarrantyStatusBadge({
   resolution,
   className,
 }: {
-  status: WarrantyStatus;
+  status: string;
   resolution?: string | null;
   className?: string;
 }) {
@@ -46,9 +47,16 @@ export function WarrantyStatusBadge({
       </Badge>
     );
   }
+  if (status === 'received' || status === 'at_supplier') {
+    return (
+      <Badge dot variant={status === 'received' ? 'info' : 'warning'} className={className}>
+        {warrantyStatusLabel(status)}
+      </Badge>
+    );
+  }
   return (
-    <Badge dot variant={STATUS_VARIANT[status] ?? 'secondary'} className={className}>
-      {WARRANTY_STATUS_LABEL[status] ?? status}
+    <Badge dot variant="outline" className={cn(CUSTOM_STAGE_TONE, className)}>
+      {warrantyStatusLabel(status)}
     </Badge>
   );
 }
@@ -132,27 +140,36 @@ export function statusDates(events: WarrantyEvent[]): Partial<Record<string, str
 }
 
 /**
- * Barra de pasos del ciclo (Recibida -> En proveedor -> Cerrada). El proveedor
- * es opcional: si se cerro sin pasar por el, ese paso queda punteado.
+ * Barra de pasos del ciclo: Recibida -> [paso del medio] -> Cerrada. El del
+ * medio es el estado en que va ("En proveedor", "En reparación"...) o, ya
+ * cerrada, el ultimo por el que paso; es opcional: si se cerro sin pasar por
+ * ninguno, queda punteado.
  */
-export function WarrantyStepper({
-  status,
-  events,
-}: {
-  status: WarrantyStatus;
-  events: WarrantyEvent[];
-}) {
+export function WarrantyStepper({ status, events }: { status: string; events: WarrantyEvent[] }) {
   const dates = statusDates(events);
-  const currentIdx = WARRANTY_STATUS_ORDER.indexOf(status);
+  const lastMiddle =
+    [...events].reverse().find((e) => isIntermediateStatus(e.toStatus))?.toStatus ?? null;
+  const middle = isIntermediateStatus(status) ? status : status === 'closed' ? lastMiddle : null;
+  const steps = [
+    { key: 'received', label: 'Recibida', icon: Clock, date: dates.received },
+    {
+      key: middle ?? 'middle',
+      label: middle ? warrantyStatusLabel(middle) : 'En proceso',
+      icon: middle ? statusIcon(middle) : Wrench,
+      date: middle ? dates[middle] : undefined,
+    },
+    { key: 'closed', label: 'Cerrada', icon: ShieldCheck, date: dates.closed },
+  ];
+  const currentIdx = status === 'received' ? 0 : status === 'closed' ? 2 : 1;
   return (
     <ol className="flex items-start">
-      {WARRANTY_STATUS_ORDER.map((s, i) => {
+      {steps.map((s, i) => {
         const done = i < currentIdx;
         const current = i === currentIdx;
-        const skipped = done && !dates[s];
-        const Icon = STATUS_ICON[s];
+        const skipped = done && !s.date;
+        const Icon = s.icon;
         return (
-          <li key={s} className="relative flex flex-1 flex-col items-center text-center">
+          <li key={s.key} className="relative flex flex-1 flex-col items-center text-center">
             {i > 0 ? (
               <span
                 aria-hidden
@@ -180,18 +197,19 @@ export function WarrantyStepper({
             </span>
             <span
               className={cn(
-                'mt-1.5 text-[11px] font-semibold leading-tight',
+                'mt-1.5 max-w-[11rem] truncate px-1 text-[11px] font-semibold leading-tight',
                 current ? 'text-foreground' : 'text-muted-foreground',
               )}
+              title={s.label}
             >
-              {WARRANTY_STATUS_LABEL[s]}
+              {s.label}
             </span>
             <span className="mt-0.5 h-3.5 font-mono text-[10px] text-muted-foreground/80">
               {skipped
                 ? 'no aplicó'
-                : dates[s] && (done || current)
-                  ? formatMoment(dates[s]!).split(',')[0]
-                  : s === 'at_supplier' && !done && !current
+                : s.date && (done || current)
+                  ? formatMoment(s.date).split(',')[0]
+                  : i === 1 && !done && !current
                     ? 'si hace falta'
                     : ''}
             </span>
