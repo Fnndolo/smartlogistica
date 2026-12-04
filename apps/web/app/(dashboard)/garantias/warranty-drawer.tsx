@@ -49,10 +49,12 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { ApiError, api } from '@/lib/api-client';
+import { compressImage } from '@/lib/compress-image';
 import { isAdmin } from '@/lib/rbac';
 import { cn, titleCaseName } from '@/lib/utils';
 
 import { ImageLightbox } from '../orders/image-lightbox';
+import { FileTagMenu, fileTagLabel } from './file-tag-menu';
 import {
   discardWarrantyUpload,
   enqueueWarrantyUploads,
@@ -145,9 +147,10 @@ function DrawerContent({ id, onClose }: { id: string; onClose: () => void }) {
   });
 
   // Esc: primero cierra el dialogo de estado/edicion; si no hay, el panel.
+  // defaultPrevented = ya lo uso el visor de fotos (o un menu) de adentro.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || dialog || editing) return;
+      if (e.key !== 'Escape' || e.defaultPrevented || dialog || editing) return;
       onClose();
     };
     document.addEventListener('keydown', onKey);
@@ -914,6 +917,23 @@ function ChoicePills({
 
 // === Conversacion ===
 
+/** Un archivo cargado en la barra, aun sin enviar (como en Pedidos). */
+interface StagedFile {
+  id: string;
+  file: File;
+  /** Vista previa local. */
+  url: string;
+  /** La foto ya achicada (se prepara apenas se carga). */
+  compact?: File;
+}
+
+/** Tope por envio: mas llena la barra; se mandan estos y se cargan los demas. */
+const MAX_STAGED = 20;
+
+function revokeStaged(items: StagedFile[]): void {
+  for (const s of items) URL.revokeObjectURL(s.url);
+}
+
 function Conversation({
   warranty,
   messages,
@@ -927,13 +947,31 @@ function Conversation({
 }) {
   const qc = useQueryClient();
   const [text, setText] = useState('');
+  // Adjuntos en STAGING: quedan cargados encima de la barra y salen al darle
+  // enviar, con lo escrito como pie del ultimo (igual que en Pedidos).
+  const [staged, setStaged] = useState<StagedFile[]>([]);
+  // Etiqueta de lo cargado; vuelve a General despues de cada envio.
   const [tag, setTag] = useState<WarrantyFileTag | null>(null);
+  const [dragging, setDragging] = useState(false);
   const [lightbox, setLightbox] = useState<number | null>(null);
   // Lo que esta subiendo (o fallo) de esta garantia: vive en la cola, asi que
   // sigue aunque se cierre el panel o se cambie de pestaña.
   const uploads = useWarrantyUploads(warranty.id);
   const listRef = useRef<HTMLDivElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
+  // Fotos achicandose: arranca al cargarlas; al enviar se espera lo que falte.
+  const compressing = useRef(new Map<string, Promise<File>>());
+  const stagedRef = useRef<StagedFile[]>([]);
+
+  useEffect(() => {
+    stagedRef.current = staged;
+  }, [staged]);
+
+  // Al cerrar el panel se sueltan las vistas previas de lo que quedo cargado.
+  useEffect(() => {
+    const ref = stagedRef;
+    return () => revokeStaged(ref.current);
+  }, []);
 
   const images = useMemo(
     () =>
@@ -943,11 +981,12 @@ function Conversation({
     [messages],
   );
 
-  // Siempre al final cuando llega algo nuevo (como un chat).
+  // Siempre al final cuando llega algo nuevo (como un chat), y cuando la
+  // barra crece con lo cargado (si no, tapa los ultimos mensajes).
   useEffect(() => {
     const el = listRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [messages.length, uploads.length]);
+  }, [messages.length, uploads.length, staged.length]);
 
   const send = useMutation({
     mutationFn: (body: string) =>
@@ -961,13 +1000,88 @@ function Conversation({
     onError: (err) => toast.error(err instanceof ApiError ? err.message : 'No se pudo enviar'),
   });
 
-  const submitText = () => {
-    const body = text.trim();
-    if (body && !send.isPending) send.mutate(body);
+  const stageFiles = (list: File[]) => {
+    const files = keepUploadable(list);
+    if (files.length === 0) return;
+    const room = Math.max(0, MAX_STAGED - staged.length);
+    if (files.length > room) {
+      toast.error(`Máximo ${MAX_STAGED} archivos por envío`, {
+        description: 'Envía los que están cargados y luego agrega los demás.',
+      });
+    }
+    const items: StagedFile[] = files.slice(0, room).map((file) => ({
+      id: crypto.randomUUID(),
+      file,
+      url: URL.createObjectURL(file),
+    }));
+    if (items.length === 0) return;
+    setStaged((s) => [...s, ...items]);
+    // Las fotos se achican YA, en segundo plano (hasta 2048 px): suben en una
+    // fraccion del tiempo y la conversacion carga liviana. Videos y
+    // documentos van tal cual.
+    for (const it of items) {
+      if (!it.file.type.startsWith('image/')) continue;
+      const job = compressImage(it.file, 2048, 0.85);
+      compressing.current.set(it.id, job);
+      void job.then((compact) => {
+        compressing.current.delete(it.id);
+        if (compact === it.file) return;
+        setStaged((s) => s.map((x) => (x.id === it.id ? { ...x, compact } : x)));
+      });
+    }
   };
 
+  const unstage = (id: string) => {
+    const gone = staged.find((x) => x.id === id);
+    if (gone) URL.revokeObjectURL(gone.url);
+    compressing.current.delete(id);
+    setStaged((s) => s.filter((x) => x.id !== id));
+  };
+
+  const submit = () => {
+    if (staged.length === 0) {
+      const body = text.trim();
+      if (body && !send.isPending) send.mutate(body);
+      return;
+    }
+    const batch = staged;
+    const note = text;
+    const batchTag = tag;
+    setStaged([]);
+    setText('');
+    setTag(null);
+    // Si alguna foto aun se esta achicando, se espera (es un instante) y la
+    // cola las sube por detras: aparecen abajo con su progreso.
+    void Promise.all(batch.map((s) => s.compact ?? compressing.current.get(s.id) ?? s.file)).then(
+      (files) => {
+        for (const s of batch) compressing.current.delete(s.id);
+        revokeStaged(batch);
+        enqueueWarrantyUploads(qc, warranty, files, batchTag, note);
+      },
+    );
+  };
+
+  const hasFiles = staged.length > 0;
+
   return (
-    <>
+    <div
+      className="relative flex min-h-0 flex-1 flex-col"
+      // Arrastrar fotos o archivos al panel tambien los carga en la barra.
+      onDragOver={(e) => {
+        if (!e.dataTransfer.types.includes('Files')) return;
+        e.preventDefault();
+        if (!dragging) setDragging(true);
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragging(false);
+      }}
+      onDrop={(e) => {
+        setDragging(false);
+        if (e.dataTransfer.files.length === 0) return;
+        e.preventDefault();
+        stageFiles(Array.from(e.dataTransfer.files));
+      }}
+    >
       <div ref={listRef} className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-4 md:px-5">
         {loading ? (
           <div className="flex justify-center py-10">
@@ -979,6 +1093,7 @@ function Conversation({
           messages.map((m) => (
             <MessageRow
               key={m.id}
+              warrantyId={warranty.id}
               message={m}
               mine={m.authorId === meId}
               onOpenImage={(msgId) => setLightbox(images.findIndex((x) => x.id === msgId))}
@@ -992,23 +1107,34 @@ function Conversation({
 
       {/* Compositor */}
       <div className="border-t border-border px-3 pb-3 pt-2 md:px-4">
-        <div className="mb-2 flex flex-wrap items-center gap-1.5">
-          <span className="text-[11px] text-muted-foreground">Los archivos van como:</span>
-          <TagChip active={tag === null} onClick={() => setTag(null)}>
-            General
-          </TagChip>
-          {(['recepcion', 'proveedor', 'cierre'] as const).map((t) => (
-            <TagChip key={t} active={tag === t} onClick={() => setTag(t)}>
-              {WARRANTY_FILE_TAG_LABEL[t]}
-            </TagChip>
-          ))}
-        </div>
+        {hasFiles ? (
+          <div className="mb-2.5">
+            <div className="flex max-h-[204px] flex-wrap gap-2.5 overflow-y-auto pr-2 pt-2">
+              {staged.map((s) => (
+                <StagedThumb key={s.id} item={s} onRemove={() => unstage(s.id)} />
+              ))}
+            </div>
+            <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+              <span className="mr-0.5 text-[11px] text-muted-foreground">
+                {staged.length === 1 ? 'Etiqueta:' : `Etiqueta de los ${staged.length}:`}
+              </span>
+              <TagChip active={tag === null} onClick={() => setTag(null)}>
+                General
+              </TagChip>
+              {(['recepcion', 'proveedor', 'cierre'] as const).map((t) => (
+                <TagChip key={t} active={tag === t} onClick={() => setTag(t)}>
+                  {WARRANTY_FILE_TAG_LABEL[t]}
+                </TagChip>
+              ))}
+            </div>
+          </div>
+        ) : null}
         <div className="flex items-end gap-2">
           <button
             type="button"
             onClick={() => fileInput.current?.click()}
             aria-label="Adjuntar fotos, videos o archivos"
-            title="Adjuntar fotos, videos o archivos (varios a la vez)"
+            title="Adjuntar fotos, videos o archivos (quedan cargados hasta que les des enviar)"
             className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-muted-foreground transition hover:bg-muted hover:text-foreground"
           >
             <Paperclip className="h-[18px] w-[18px]" />
@@ -1021,29 +1147,42 @@ function Conversation({
             className="hidden"
             onChange={(e) => {
               // Se copian YA: al limpiar el input el FileList se vacia.
-              const files = keepUploadable(Array.from(e.target.files ?? []));
+              const files = Array.from(e.target.files ?? []);
               e.target.value = '';
-              enqueueWarrantyUploads(qc, warranty, files, tag);
+              stageFiles(files);
             }}
           />
           <textarea
             value={text}
             onChange={(e) => setText(e.target.value)}
+            // Pegar una foto copiada (Ctrl+V) tambien la carga en la barra.
+            onPaste={(e) => {
+              const files = Array.from(e.clipboardData?.files ?? []);
+              if (files.length === 0) return;
+              e.preventDefault();
+              stageFiles(files);
+            }}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
-                submitText();
+                submit();
               }
             }}
             rows={1}
-            placeholder="Escribe una nota…"
+            placeholder={hasFiles ? 'Agrega un comentario (opcional)…' : 'Escribe una nota…'}
             className="max-h-32 min-h-10 flex-1 resize-none rounded-2xl border border-input bg-background px-3.5 py-2.5 text-sm shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           />
           <button
             type="button"
-            onClick={submitText}
-            disabled={!text.trim() || send.isPending}
-            aria-label="Enviar"
+            onClick={submit}
+            // Que el boton no le robe el foco al campo (bajaba el teclado en cel).
+            onPointerDown={(e) => e.preventDefault()}
+            disabled={(!text.trim() && !hasFiles) || send.isPending}
+            aria-label={
+              hasFiles
+                ? `Enviar ${staged.length} archivo${staged.length === 1 ? '' : 's'}`
+                : 'Enviar'
+            }
             className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-accent text-accent-foreground shadow-sm transition hover:brightness-110 disabled:opacity-40"
           >
             {send.isPending ? (
@@ -1055,15 +1194,79 @@ function Conversation({
         </div>
       </div>
 
+      {dragging ? (
+        <div className="pointer-events-none absolute inset-2 z-20 flex flex-col items-center justify-center gap-1.5 rounded-2xl border-2 border-dashed border-accent/60 bg-background/90 text-accent">
+          <Paperclip className="h-5 w-5" />
+          <p className="text-sm font-medium">Suelta para cargar los archivos</p>
+          <p className="text-[11.5px] text-muted-foreground">
+            Quedan en la barra hasta que les des enviar
+          </p>
+        </div>
+      ) : null}
+
       {lightbox !== null && lightbox >= 0 ? (
         <ImageLightbox
           images={images}
           index={lightbox}
           onClose={() => setLightbox(null)}
           onNavigate={setLightbox}
+          // La etiqueta de la foto que se ve, para cambiarla desde el visor.
+          actions={(i) => {
+            const msg = messages.find((m) => m.id === images[i]?.id);
+            return msg ? (
+              <FileTagMenu key={msg.id} warrantyId={warranty.id} message={msg} variant="lightbox" />
+            ) : null;
+          }}
         />
       ) : null}
-    </>
+    </div>
+  );
+}
+
+/** Miniatura de un archivo cargado en la barra, con su X para quitarlo. */
+function StagedThumb({ item: s, onRemove }: { item: StagedFile; onRemove: () => void }) {
+  const mime = s.file.type;
+  return (
+    <div className="relative" title={`${s.file.name} · ${fileSize(s.file.size)}`}>
+      {mime.startsWith('image/') ? (
+        // eslint-disable-next-line @next/next/no-img-element
+        <img
+          src={s.url}
+          alt={s.file.name}
+          decoding="async"
+          className="h-20 w-20 rounded-xl border border-border bg-muted object-cover"
+        />
+      ) : mime.startsWith('video/') ? (
+        <div className="relative h-20 w-20 overflow-hidden rounded-xl border border-border bg-black">
+          <video
+            src={`${s.url}#t=0.1`}
+            muted
+            playsInline
+            preload="metadata"
+            className="h-full w-full object-cover"
+          />
+          <span className="absolute bottom-1 left-1 inline-flex items-center gap-0.5 rounded bg-black/60 px-1 py-px text-[9px] font-medium text-white">
+            <Video className="h-2.5 w-2.5" />
+            {fileSize(s.file.size)}
+          </span>
+        </div>
+      ) : (
+        <div className="flex h-20 w-20 flex-col items-center justify-center gap-1 rounded-xl border border-border bg-muted px-1.5 text-center">
+          <FileText className="h-4 w-4 text-muted-foreground" />
+          <span className="line-clamp-2 break-all text-[9px] leading-tight text-muted-foreground">
+            {s.file.name}
+          </span>
+        </div>
+      )}
+      <button
+        type="button"
+        onClick={onRemove}
+        aria-label={`Quitar ${s.file.name}`}
+        className="absolute -right-1.5 -top-1.5 flex h-6 w-6 items-center justify-center rounded-full bg-foreground text-background shadow-md transition hover:scale-105"
+      >
+        <X className="h-3.5 w-3.5" />
+      </button>
+    </div>
   );
 }
 
@@ -1073,7 +1276,16 @@ function Conversation({
  */
 function UploadBubble({ upload: u }: { upload: WarrantyUpload }) {
   const mime = u.file.type;
-  const Icon = mime.startsWith('video/') ? Video : mime.startsWith('image/') ? ImageIcon : FileText;
+  const isImage = mime.startsWith('image/');
+  const Icon = mime.startsWith('video/') ? Video : isImage ? ImageIcon : FileText;
+  // La foto se ve mientras sube (vista previa local).
+  const [preview, setPreview] = useState<string | null>(null);
+  useEffect(() => {
+    if (!isImage) return;
+    const url = URL.createObjectURL(u.file);
+    setPreview(url);
+    return () => URL.revokeObjectURL(url);
+  }, [u.file, isImage]);
   const failed = u.state === 'error';
   const status = failed
     ? (u.error ?? 'No se subió')
@@ -1091,14 +1303,23 @@ function UploadBubble({ upload: u }: { upload: WarrantyUpload }) {
         )}
       >
         <div className="flex items-center gap-2.5">
-          <span
-            className={cn(
-              'flex h-8 w-8 shrink-0 items-center justify-center rounded-md',
-              failed ? 'bg-destructive/10 text-destructive' : 'bg-accent/15 text-accent',
-            )}
-          >
-            <Icon className="h-4 w-4" />
-          </span>
+          {preview ? (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img
+              src={preview}
+              alt=""
+              className={cn('h-8 w-8 shrink-0 rounded-md object-cover', failed && 'opacity-60')}
+            />
+          ) : (
+            <span
+              className={cn(
+                'flex h-8 w-8 shrink-0 items-center justify-center rounded-md',
+                failed ? 'bg-destructive/10 text-destructive' : 'bg-accent/15 text-accent',
+              )}
+            >
+              <Icon className="h-4 w-4" />
+            </span>
+          )}
           <div className="min-w-0 flex-1">
             <p className="truncate text-[12.5px] font-medium" title={u.file.name}>
               {u.file.name}
@@ -1114,6 +1335,11 @@ function UploadBubble({ upload: u }: { upload: WarrantyUpload }) {
             </p>
           </div>
         </div>
+        {u.caption ? (
+          <p className="mt-1.5 line-clamp-3 whitespace-pre-wrap break-words text-[12.5px] leading-snug">
+            {u.caption}
+          </p>
+        ) : null}
         {failed ? (
           <div className="mt-2 flex justify-end gap-1.5">
             <Button size="sm" variant="ghost" onClick={() => discardWarrantyUpload(u.id)}>
@@ -1167,10 +1393,12 @@ function TagChip({
 }
 
 function MessageRow({
+  warrantyId,
   message: m,
   mine,
   onOpenImage,
 }: {
+  warrantyId: string;
   message: WarrantyMessage;
   mine: boolean;
   onOpenImage: (messageId: string) => void;
@@ -1202,7 +1430,7 @@ function MessageRow({
         </span>
       ) : null}
       {m.kind === 'file' ? (
-        <FileBubble message={m} mine={mine} onOpenImage={onOpenImage} />
+        <FileBubble warrantyId={warrantyId} message={m} mine={mine} onOpenImage={onOpenImage} />
       ) : (
         <div
           className={cn(
@@ -1223,10 +1451,12 @@ function MessageRow({
 }
 
 function FileBubble({
+  warrantyId,
   message: m,
   mine,
   onOpenImage,
 }: {
+  warrantyId: string;
   message: WarrantyMessage;
   mine: boolean;
   onOpenImage: (messageId: string) => void;
@@ -1235,23 +1465,26 @@ function FileBubble({
   const tone = mine
     ? 'rounded-br-sm bg-accent text-accent-foreground'
     : 'rounded-bl-sm bg-muted text-foreground';
-  const tagLabel = m.tag ? WARRANTY_FILE_TAG_LABEL[m.tag] : null;
   const caption = m.body ? (
     <p className="whitespace-pre-wrap break-words px-3 py-2 text-[13px] leading-snug">{m.body}</p>
   ) : null;
-  const tagChip = tagLabel ? (
-    <span className="absolute left-2 top-2 rounded-full bg-black/55 px-2 py-0.5 text-[10px] font-semibold text-white backdrop-blur-sm">
-      {tagLabel}
-    </span>
-  ) : null;
+  // La etiqueta es un BOTON: tocarla deja cambiarla (y queda en la actividad).
+  const tagMenu = (
+    <FileTagMenu
+      warrantyId={warrantyId}
+      message={m}
+      variant="media"
+      className="absolute left-2 top-2"
+    />
+  );
 
   if (m.attachmentUrl && mime.startsWith('image/')) {
     return (
-      <div className={cn('w-[230px] max-w-full overflow-hidden rounded-[14px]', tone)}>
+      <div className={cn('relative w-[230px] max-w-full overflow-hidden rounded-[14px]', tone)}>
         <button
           type="button"
           onClick={() => onOpenImage(m.id)}
-          className="relative block w-full cursor-zoom-in bg-muted"
+          className="block w-full cursor-zoom-in bg-muted"
           title={m.attachmentName ?? undefined}
         >
           {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -1261,8 +1494,8 @@ function FileBubble({
             decoding="async"
             className="h-auto max-h-64 w-full object-cover"
           />
-          {tagChip}
         </button>
+        {tagMenu}
         {caption}
       </div>
     );
@@ -1276,42 +1509,58 @@ function FileBubble({
           preload="metadata"
           className="max-h-64 w-full bg-black"
         />
-        {tagChip}
+        {tagMenu}
         {caption}
       </div>
     );
   }
   const name = m.attachmentName ?? 'archivo';
   const ext = (/\.([a-z0-9]{1,6})$/i.exec(name)?.[1] ?? 'file').toUpperCase();
+  const href = m.attachmentUrl ?? undefined;
   return (
     <div className={cn('w-[230px] max-w-full overflow-hidden rounded-[14px]', tone)}>
-      <a
-        href={m.attachmentUrl ?? undefined}
-        target="_blank"
-        rel="noreferrer"
-        className="flex items-center gap-3 px-3 py-2.5"
-      >
-        <span
+      <div className="flex items-center gap-3 px-3 py-2.5">
+        <a
+          href={href}
+          target="_blank"
+          rel="noreferrer"
+          tabIndex={-1}
+          aria-hidden
           className={cn(
             'flex h-9 w-9 shrink-0 items-center justify-center rounded-md text-[9px] font-bold tracking-wide',
             mine ? 'bg-accent-foreground/20' : 'bg-muted-foreground/15 text-muted-foreground',
           )}
         >
           {ext.slice(0, 4)}
-        </span>
+        </a>
         <div className="min-w-0 flex-1">
-          <p className="truncate text-sm font-medium">{name}</p>
-          <p
-            className={cn(
-              'text-[11px]',
-              mine ? 'text-accent-foreground/70' : 'text-muted-foreground',
-            )}
+          <a
+            href={href}
+            target="_blank"
+            rel="noreferrer"
+            title={name}
+            className="block truncate text-sm font-medium hover:underline"
           >
-            {tagLabel ?? 'Toca para abrir'}
-          </p>
+            {name}
+          </a>
+          <FileTagMenu
+            warrantyId={warrantyId}
+            message={m}
+            variant="file"
+            className="-ml-1 mt-0.5"
+          />
         </div>
-        <Download className="h-4 w-4 shrink-0 opacity-80" />
-      </a>
+        <a
+          href={href}
+          target="_blank"
+          rel="noreferrer"
+          aria-label={`Abrir ${name}`}
+          title="Abrir"
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full opacity-80 transition hover:bg-black/10 hover:opacity-100 dark:hover:bg-white/10"
+        >
+          <Download className="h-4 w-4" />
+        </a>
+      </div>
       {caption}
     </div>
   );
@@ -1457,6 +1706,13 @@ function DetailTab({
           index={lightbox}
           onClose={() => setLightbox(null)}
           onNavigate={setLightbox}
+          // Cambiar la etiqueta desde el visor la mueve de grupo aqui mismo.
+          actions={(i) => {
+            const msg = files.find((f) => f.id === images[i]?.id);
+            return msg ? (
+              <FileTagMenu key={msg.id} warrantyId={w.id} message={msg} variant="lightbox" />
+            ) : null;
+          }}
         />
       ) : null}
     </div>
@@ -1533,6 +1789,21 @@ function show(v: unknown): string {
   return String(v);
 }
 
+function asFileTag(v: unknown): WarrantyFileTag | null {
+  return v === 'recepcion' || v === 'proveedor' || v === 'cierre' ? v : null;
+}
+
+/** Cambio de etiqueta de un archivo: { file, from, to } del evento 'file_tag'. */
+function fileTagChange(e: WarrantyEvent): { file: string; from: string; to: string } | null {
+  if (e.type !== 'file_tag' || !e.data) return null;
+  const d = e.data as Record<string, unknown>;
+  return {
+    file: typeof d.file === 'string' && d.file ? d.file : 'Archivo',
+    from: fileTagLabel(asFileTag(d.from)),
+    to: fileTagLabel(asFileTag(d.to)),
+  };
+}
+
 function ActivityTab({ events }: { events: WarrantyEvent[] }) {
   const ordered = [...events].reverse();
   return (
@@ -1546,7 +1817,9 @@ function ActivityTab({ events }: { events: WarrantyEvent[] }) {
             e.fromStatus === 'closed'
               ? 'Reabierta'
               : `${warrantyStatusLabel(e.fromStatus)} → ${warrantyStatusLabel(e.toStatus)}`;
+        else if (e.type === 'file_tag') title = 'Etiqueta de archivo cambiada';
         else title = 'Datos editados';
+        const retag = fileTagChange(e);
         const changes =
           e.type === 'updated' && e.data
             ? Object.entries(e.data as Record<string, [unknown, unknown]>)
@@ -1564,7 +1837,9 @@ function ActivityTab({ events }: { events: WarrantyEvent[] }) {
               <span
                 className={cn(
                   'h-2 w-2 rounded-full',
-                  e.type === 'updated' ? 'bg-muted-foreground/50' : 'bg-accent',
+                  e.type === 'updated' || e.type === 'file_tag'
+                    ? 'bg-muted-foreground/50'
+                    : 'bg-accent',
                 )}
               />
             </span>
@@ -1579,6 +1854,15 @@ function ActivityTab({ events }: { events: WarrantyEvent[] }) {
               {e.note ? (
                 <p className="mt-1.5 whitespace-pre-wrap rounded-lg bg-muted/50 px-2.5 py-1.5 text-[12.5px]">
                   {e.note}
+                </p>
+              ) : null}
+              {retag ? (
+                <p className="mt-1.5 text-[12px]">
+                  <span className="break-all text-muted-foreground">{retag.file}:</span>{' '}
+                  <span className="text-muted-foreground line-through decoration-muted-foreground/40">
+                    {retag.from}
+                  </span>{' '}
+                  → <span className="font-medium">{retag.to}</span>
                 </p>
               ) : null}
               {changes.length > 0 ? (

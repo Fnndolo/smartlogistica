@@ -16,7 +16,8 @@ import {
   resolvePreset,
 } from '@/lib/date-presets';
 
-export function DateRangeFilter() {
+/** `label`: que fecha filtra ("Creado" en pedidos, "Recibida" en garantias). */
+export function DateRangeFilter({ label: fieldLabel = 'Creado' }: { label?: string } = {}) {
   const pathname = usePathname();
   const searchParams = useSearchParams();
 
@@ -107,11 +108,14 @@ export function DateRangeFilter() {
         variant="outline"
         size="sm"
         onClick={() => setOpen((s) => !s)}
-        className={cn('h-[34px] rounded-lg font-normal text-muted-foreground', hasFilter && 'border-accent/40')}
+        className={cn(
+          'h-[34px] rounded-lg font-normal text-muted-foreground',
+          hasFilter && 'border-accent/40',
+        )}
       >
         <Calendar className="h-3.5 w-3.5 text-muted-foreground/70" />
         <span className="text-xs">
-          Creado: <span className="font-semibold text-foreground">{label}</span>
+          {fieldLabel}: <span className="font-semibold text-foreground">{label}</span>
         </span>
         {hasFilter ? (
           <span

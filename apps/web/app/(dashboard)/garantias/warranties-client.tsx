@@ -1,25 +1,27 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { usePathname, useSearchParams } from 'next/navigation';
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  AlertTriangle,
   ChevronLeft,
   ChevronRight,
   Clock,
+  Flag,
   Paperclip,
-  Search,
   ShieldCheck,
   ShieldPlus,
+  Store,
+  Tag,
   Truck,
+  UserRound,
   Wrench,
-  X,
+  type LucideIcon,
 } from 'lucide-react';
 import {
-  isIntermediateStatus,
-  warrantyListFilterSchema,
-  warrantyStatusLabel,
-  type WarrantyListFilter,
+  WARRANTY_STATUS_FILTER_ALL,
+  type WarrantyFacets,
   type WarrantyListResponse,
   type WarrantySummary,
 } from '@smartlogistica/shared';
@@ -30,69 +32,82 @@ import { api } from '@/lib/api-client';
 import { cn, replaceUrlParams, titleCaseName } from '@/lib/utils';
 
 import { ClaimChip } from '../orders/claim-chip';
+import { DateRangeFilter } from '../orders/date-range-filter';
+import { SearchFilter } from '../orders/search-filter';
 import { useOrdersStream } from '../orders/use-orders-stream';
 import { UploadTray } from './upload-queue';
 import { WarrantyDrawer } from './warranty-drawer';
+import {
+  ClearWarrantyFilters,
+  WarrantyMultiFilter,
+  WarrantyStatusFilter,
+  hasWarrantyFilters,
+} from './warranty-filters';
 import { WarrantyFormDialog } from './warranty-form';
-import { AgeChip, WarrantyStatusBadge, formatDay, radicado, statusIcon } from './warranty-ui';
+import { AgeChip, WarrantyStatusBadge, formatDay, radicado } from './warranty-ui';
 
 const PAGE_SIZE = 50;
 
 type Counts = WarrantyListResponse['counts'];
+type Tint = 'accent' | 'info' | 'warn' | 'bad';
 
-/** Las tarjetas de arriba: las tres etapas del ciclo (y filtran la lista). */
-const STAGES: {
-  filter: 'received' | 'in_progress' | 'closed';
+const TINT: Record<Tint, string> = {
+  accent: 'bg-accent/10 text-accent',
+  info: 'bg-sky-500/10 text-sky-600 dark:text-sky-400',
+  warn: 'bg-amber-500/12 text-amber-600 dark:text-amber-400',
+  bad: 'bg-destructive/10 text-destructive',
+};
+
+/** El pulso: 4 metricas (como en Pedidos), con los filtros puestos menos el de estado. */
+const TILES: {
+  icon: LucideIcon;
+  tint: Tint;
   label: string;
   sub: string;
-  icon: typeof Clock;
-  tint: string;
-  count: (c: Counts) => number;
+  value: (c: Counts) => number;
 }[] = [
   {
-    filter: 'received',
-    label: 'Recibidas',
-    sub: 'en la tienda',
-    icon: Clock,
-    tint: 'bg-sky-500/10 text-sky-600 dark:text-sky-400',
-    count: (c) => c.received,
+    icon: ShieldCheck,
+    tint: 'accent',
+    label: 'En trámite',
+    sub: 'sin cerrar',
+    value: (c) => c.received + c.inProgress,
   },
+  { icon: Clock, tint: 'info', label: 'Recibidas', sub: 'en la tienda', value: (c) => c.received },
   {
-    filter: 'in_progress',
+    icon: Wrench,
+    tint: 'warn',
     label: 'En proceso',
     sub: 'proveedor, reparación…',
-    icon: Wrench,
-    tint: 'bg-amber-500/12 text-amber-600 dark:text-amber-400',
-    count: (c) => c.inProgress,
+    value: (c) => c.inProgress,
   },
   {
-    filter: 'closed',
-    label: 'Cerradas',
-    sub: 'resueltas',
-    icon: ShieldCheck,
-    tint: 'bg-muted text-muted-foreground',
-    count: (c) => c.closed,
+    icon: AlertTriangle,
+    tint: 'bad',
+    label: 'Más de 15 días',
+    sub: 'abiertas, hay que moverlas',
+    value: (c) => c.overdue,
   },
 ];
 
-const FILTERS: { id: WarrantyListFilter; label: string }[] = [
-  { id: 'open', label: 'En trámite' },
-  { id: 'all', label: 'Todas' },
+/** De la URL (español) a la consulta del API: ?responsable=x -> assignee=x. */
+const URL_TO_API: [string, string][] = [
+  ['estado', 'status'],
+  ['q', 'q'],
+  ['from', 'from'],
+  ['to', 'to'],
+  ['responsable', 'assignee'],
+  ['tienda', 'store'],
+  ['proveedor', 'supplier'],
+  ['marca', 'brand'],
+  ['cierre', 'resolution'],
 ];
 
-/** Nombre del filtro activo (para la miga de pan). */
-function filterLabel(status: WarrantyListFilter): string {
-  if (status === 'open') return 'En trámite';
-  if (status === 'all') return 'Todas';
-  if (status === 'in_progress') return 'En proceso';
-  return warrantyStatusLabel(status);
-}
-
 /**
- * GARANTIAS: la hoja de calculo hecha vista. Arriba el pulso por estado (que
- * filtra), la busqueda por cliente/cedula/IMEI/factura/radicado y la lista de
- * las que estan en tramite, de la mas vieja a la mas nueva: la que lleva mas
- * dias es la que hay que mover primero.
+ * GARANTIAS: la hoja de calculo hecha vista. Arriba el pulso, luego la
+ * busqueda (mira todos los campos) y los filtros con el diseño de Pedidos
+ * (estado, fecha de recepcion, responsable, tienda, proveedor, marca, motivo
+ * de cierre), y la lista: las abiertas de la mas vieja a la mas nueva.
  */
 export function WarrantiesClient() {
   const pathname = usePathname();
@@ -100,12 +115,15 @@ export function WarrantiesClient() {
   const qc = useQueryClient();
   const me = useCurrentUser();
 
-  const parsedStatus = warrantyListFilterSchema.safeParse(searchParams.get('estado') ?? 'open');
-  const status: WarrantyListFilter = parsedStatus.success ? parsedStatus.data : 'open';
-  const q = searchParams.get('q') ?? '';
   const page = Math.max(1, Number(searchParams.get('page')) || 1);
   const openId = searchParams.get('g');
   const [creating, setCreating] = useState(false);
+  const filtered = hasWarrantyFilters(new URLSearchParams(searchParams.toString()));
+  const statusValues = searchParams.getAll('estado');
+  // "Motivo de cierre" solo tiene sentido si se estan viendo cerradas.
+  const seesClosed = statusValues.some(
+    (v) => v === 'cerrada' || v === 'closed' || v === WARRANTY_STATUS_FILTER_ALL || v === 'all',
+  );
 
   const setParams = useCallback(
     (patch: Record<string, string | null>) => {
@@ -119,15 +137,26 @@ export function WarrantiesClient() {
     [pathname, searchParams],
   );
 
+  const apiQuery = useMemo(() => {
+    const p = new URLSearchParams();
+    for (const [from, to] of URL_TO_API) {
+      for (const v of searchParams.getAll(from)) if (v.trim()) p.append(to, v.trim());
+    }
+    p.set('page', String(page));
+    p.set('limit', String(PAGE_SIZE));
+    return p.toString();
+  }, [searchParams, page]);
+
   const { data, isLoading, isPlaceholderData } = useQuery({
-    queryKey: ['warranties', status, q, page],
-    queryFn: () => {
-      const p = new URLSearchParams({ status, page: String(page), limit: String(PAGE_SIZE) });
-      if (q) p.set('q', q);
-      return api.get<WarrantyListResponse>(`/v1/warranties?${p.toString()}`);
-    },
+    queryKey: ['warranties', apiQuery],
+    queryFn: () => api.get<WarrantyListResponse>(`/v1/warranties?${apiQuery}`),
     placeholderData: keepPreviousData,
     staleTime: 15_000,
+  });
+  const { data: facets } = useQuery({
+    queryKey: ['warranty-facets'],
+    queryFn: () => api.get<WarrantyFacets>('/v1/warranties/facets'),
+    staleTime: 60_000,
   });
 
   // En vivo: otra persona radica, cambia un estado o sube un archivo.
@@ -136,6 +165,7 @@ export function WarrantiesClient() {
       (event) => {
         if (event?.kind !== 'warranty.changed') return;
         void qc.invalidateQueries({ queryKey: ['warranties'] });
+        void qc.invalidateQueries({ queryKey: ['warranty-facets'] });
         const wid = typeof event.warrantyId === 'string' ? event.warrantyId : null;
         if (wid) {
           void qc.invalidateQueries({ queryKey: ['warranty', wid] });
@@ -151,12 +181,14 @@ export function WarrantiesClient() {
   const openCount = counts ? counts.received + counts.inProgress : null;
   const totalPages = data?.totalPages ?? 1;
 
-  // Todos los estados del medio (los creados salen aunque esten en 0) y el
-  // filtrado aunque ya no exista (alguien lo quito con la URL abierta).
-  const stageChips = counts ? [...counts.stages] : [];
-  if (isIntermediateStatus(status) && !stageChips.some((s) => s.value === status)) {
-    stageChips.push({ value: status, label: warrantyStatusLabel(status), count: 0 });
-  }
+  // Miga: el estado que se esta viendo.
+  const statusCrumb = (() => {
+    const v = statusValues.filter((x) => x !== 'tramite' && x !== 'open');
+    if (v.length === 0) return 'En trámite';
+    if (v.includes(WARRANTY_STATUS_FILTER_ALL) || v.includes('all')) return 'Todas';
+    if (v.length > 1) return `${v.length} estados`;
+    return counts?.statuses.find((s) => s.value === v[0])?.label ?? 'Filtradas';
+  })();
 
   return (
     <div className="space-y-5">
@@ -169,13 +201,18 @@ export function WarrantiesClient() {
         <nav className="relative mb-1.5 flex items-center gap-1.5 text-[11.5px] text-muted-foreground">
           <span className="font-medium">Garantías</span>
           <span aria-hidden>·</span>
-          <span>{filterLabel(status)}</span>
+          <span>{statusCrumb}</span>
         </nav>
         <div className="relative flex flex-wrap items-center gap-3">
           <h1 className="text-[19px] font-semibold leading-tight tracking-[-0.02em]">Garantías</h1>
           {openCount !== null ? (
             <span className="rounded-full bg-accent/10 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-accent">
               {openCount} en trámite
+            </span>
+          ) : null}
+          {data && filtered ? (
+            <span className="text-[12px] text-muted-foreground">
+              {data.total} {data.total === 1 ? 'coincide' : 'coinciden'}
             </span>
           ) : null}
           <div className="ml-auto">
@@ -187,107 +224,96 @@ export function WarrantiesClient() {
         </div>
       </div>
 
-      {/* Pulso por etapa (filtra) */}
-      <div className="grid grid-cols-3 gap-2 md:gap-3">
-        {STAGES.map((s) => {
-          const Icon = s.icon;
-          // "En proceso" queda marcada tambien con uno de sus estados filtrado.
-          const active =
-            status === s.filter || (s.filter === 'in_progress' && isIntermediateStatus(status));
-          const v = counts ? s.count(counts) : null;
+      {/* Pulso: 4 metricas (no filtran; los filtros estan abajo, como en Pedidos) */}
+      <div className="grid grid-cols-2 gap-2.5 sm:gap-3 lg:grid-cols-4">
+        {TILES.map((t) => {
+          const Icon = t.icon;
+          const v = counts ? t.value(counts) : null;
           return (
-            <button
-              key={s.filter}
-              type="button"
-              onClick={() =>
-                setParams({ estado: status === s.filter ? null : s.filter, page: null })
-              }
-              className={cn(
-                'shadow-card flex flex-col items-center gap-1.5 rounded-xl border bg-card px-3 py-3 text-center transition-all hover:-translate-y-px hover:shadow-float',
-                active ? 'border-accent ring-2 ring-accent/20' : 'border-border',
-              )}
+            <div
+              key={t.label}
+              className="shadow-card flex flex-col items-center gap-1.5 rounded-xl border border-border bg-card px-3 py-3 text-center transition-all hover:-translate-y-px hover:shadow-float"
             >
               <div className="flex items-center justify-center gap-2 text-[10.5px] font-semibold uppercase tracking-wider text-muted-foreground">
-                <span className={cn('flex h-6 w-6 items-center justify-center rounded-md', s.tint)}>
+                <span
+                  className={cn(
+                    'flex h-6 w-6 items-center justify-center rounded-md',
+                    TINT[t.tint],
+                  )}
+                >
                   <Icon className="h-3.5 w-3.5" />
                 </span>
-                {s.label}
+                {t.label}
               </div>
               {v === null ? (
                 <div className="h-7 w-10 animate-pulse rounded bg-muted" />
               ) : (
-                <div className="text-2xl font-semibold leading-none tracking-tight tabular-nums">
+                <div
+                  className={cn(
+                    'text-2xl font-semibold leading-none tracking-tight tabular-nums',
+                    t.tint === 'bad' && v > 0 && 'text-destructive',
+                  )}
+                >
                   {v}
                 </div>
               )}
-              <div className="hidden text-[11.5px] text-muted-foreground sm:block">{s.sub}</div>
-            </button>
+              <div className="text-[11.5px] text-muted-foreground">{t.sub}</div>
+            </div>
           );
         })}
       </div>
 
-      {/* Cada estado del medio con cuantas tiene: filtra la lista */}
-      {stageChips.length > 0 ? (
-        <div className="-mt-1.5 flex flex-wrap items-center gap-1.5">
-          <span className="mr-0.5 text-[11.5px] text-muted-foreground">En proceso:</span>
-          {stageChips.map((s) => {
-            const active = status === s.value;
-            const Icon = statusIcon(s.value);
-            return (
-              <button
-                key={s.value}
-                type="button"
-                aria-pressed={active}
-                onClick={() => setParams({ estado: active ? 'in_progress' : s.value, page: null })}
-                className={cn(
-                  'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[12px] font-medium transition-colors',
-                  active
-                    ? 'border-accent bg-accent text-accent-foreground'
-                    : s.count === 0
-                      ? 'border-dashed border-border bg-transparent text-muted-foreground/80 hover:border-accent/40 hover:text-foreground'
-                      : 'border-border bg-card text-muted-foreground hover:border-accent/40 hover:text-foreground',
-                )}
-              >
-                <Icon className="h-3.5 w-3.5" />
-                {s.label}
-                <span
-                  className={cn(
-                    'font-mono text-[11px] tabular-nums',
-                    active
-                      ? 'text-accent-foreground/80'
-                      : s.count === 0
-                        ? 'text-muted-foreground/70'
-                        : 'text-foreground/70',
-                  )}
-                >
-                  {s.count}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      ) : null}
-
-      {/* Filtros + busqueda */}
+      {/* Busqueda + filtros (mismo diseño que Pedidos) */}
       <div className="flex flex-wrap items-center gap-2">
-        <div className="flex rounded-lg border border-border bg-card p-0.5">
-          {FILTERS.map((f) => (
-            <button
-              key={f.id}
-              type="button"
-              onClick={() => setParams({ estado: f.id === 'open' ? null : f.id, page: null })}
-              className={cn(
-                'rounded-md px-3 py-1.5 text-[12.5px] font-medium transition-colors',
-                status === f.id
-                  ? 'bg-accent text-accent-foreground'
-                  : 'text-muted-foreground hover:text-foreground',
-              )}
-            >
-              {f.label}
-            </button>
-          ))}
-        </div>
-        <SearchBox value={q} onChange={(v) => setParams({ q: v || null, page: null })} />
+        <SearchFilter
+          wide
+          label="Buscar garantías"
+          placeholder="Buscar cliente, cédula, IMEI, factura, proveedor, motivo…"
+        />
+        <WarrantyStatusFilter statuses={counts?.statuses} />
+        <DateRangeFilter label="Recibida" />
+        <WarrantyMultiFilter
+          param="responsable"
+          icon={UserRound}
+          label="Responsable"
+          options={facets?.assignees}
+          format={(o) => (o.value === 'ninguno' ? o.label : titleCaseName(o.label))}
+          manyLabel={(n) => `${n} personas`}
+        />
+        <WarrantyMultiFilter
+          param="tienda"
+          icon={Store}
+          label="Tienda"
+          allLabel="Todas"
+          options={facets?.stores}
+          format={(o) => titleCaseName(o.label)}
+          manyLabel={(n) => `${n} tiendas`}
+        />
+        <WarrantyMultiFilter
+          param="proveedor"
+          icon={Truck}
+          label="Proveedor"
+          options={facets?.suppliers}
+          manyLabel={(n) => `${n} proveedores`}
+        />
+        <WarrantyMultiFilter
+          param="marca"
+          icon={Tag}
+          label="Marca"
+          allLabel="Todas"
+          options={facets?.brands}
+          manyLabel={(n) => `${n} marcas`}
+        />
+        {seesClosed || searchParams.getAll('cierre').length > 0 ? (
+          <WarrantyMultiFilter
+            param="cierre"
+            icon={Flag}
+            label="Motivo de cierre"
+            options={facets?.resolutions}
+            manyLabel={(n) => `${n} motivos`}
+          />
+        ) : null}
+        <ClearWarrantyFilters />
       </div>
 
       {/* Lista */}
@@ -299,7 +325,7 @@ export function WarrantiesClient() {
             ))}
           </div>
         ) : items.length === 0 ? (
-          <EmptyState searching={Boolean(q)} onCreate={() => setCreating(true)} />
+          <EmptyState filtered={filtered} onCreate={() => setCreating(true)} />
         ) : (
           <>
             <div className="shadow-card hidden overflow-hidden rounded-xl border border-border bg-card md:block">
@@ -493,49 +519,7 @@ function SupplierCell({ w }: { w: WarrantySummary }) {
   );
 }
 
-function SearchBox({ value, onChange }: { value: string; onChange: (v: string) => void }) {
-  const [text, setText] = useState(value);
-  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // Si la URL cambia por fuera (atras/adelante), el campo la sigue.
-  useEffect(() => setText(value), [value]);
-  useEffect(
-    () => () => {
-      if (timer.current) clearTimeout(timer.current);
-    },
-    [],
-  );
-  return (
-    <div className="flex min-w-[220px] flex-1 items-center gap-2 rounded-lg border border-border bg-card px-3 shadow-sm focus-within:ring-2 focus-within:ring-ring">
-      <Search className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-      <input
-        value={text}
-        onChange={(e) => {
-          const v = e.target.value;
-          setText(v);
-          if (timer.current) clearTimeout(timer.current);
-          timer.current = setTimeout(() => onChange(v.trim()), 300);
-        }}
-        placeholder="Cliente, cédula, IMEI, factura o radicado…"
-        className="h-9 flex-1 bg-transparent text-sm outline-none"
-      />
-      {text ? (
-        <button
-          type="button"
-          onClick={() => {
-            setText('');
-            onChange('');
-          }}
-          aria-label="Limpiar búsqueda"
-          className="text-muted-foreground hover:text-foreground"
-        >
-          <X className="h-3.5 w-3.5" />
-        </button>
-      ) : null}
-    </div>
-  );
-}
-
-function EmptyState({ searching, onCreate }: { searching: boolean; onCreate: () => void }) {
+function EmptyState({ filtered, onCreate }: { filtered: boolean; onCreate: () => void }) {
   return (
     <div className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border bg-card/50 px-6 py-14 text-center">
       <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-accent/10 text-accent">
@@ -543,20 +527,22 @@ function EmptyState({ searching, onCreate }: { searching: boolean; onCreate: () 
       </span>
       <div>
         <p className="text-[14px] font-medium">
-          {searching ? 'Ninguna garantía coincide' : 'No hay garantías aquí'}
+          {filtered ? 'Ninguna garantía coincide' : 'No hay garantías en trámite'}
         </p>
         <p className="mt-0.5 text-[12.5px] text-muted-foreground">
-          {searching
-            ? 'Prueba con otra cédula, IMEI o número de radicado.'
+          {filtered
+            ? 'Prueba con otra búsqueda o quita algún filtro.'
             : 'Cuando un cliente traiga un equipo, radícalo aquí.'}
         </p>
       </div>
-      {!searching ? (
+      {filtered ? (
+        <ClearWarrantyFilters />
+      ) : (
         <Button variant="outline" onClick={onCreate}>
           <ShieldPlus className="h-4 w-4" />
           Nueva garantía
         </Button>
-      ) : null}
+      )}
     </div>
   );
 }

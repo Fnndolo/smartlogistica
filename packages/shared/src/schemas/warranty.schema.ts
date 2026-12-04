@@ -45,6 +45,32 @@ export function warrantyStatusLabel(status: string | null | undefined): string {
   return status === 'ready' ? 'Lista para entregar' : status;
 }
 
+/** Como va un estado en la URL de la lista (?estado=en-reparacion): sin tildes ni espacios. */
+const BUILTIN_STATUS_SLUG: Record<WarrantyBuiltinStatus, string> = {
+  received: 'recibida',
+  at_supplier: 'proveedor',
+  closed: 'cerrada',
+};
+
+export function warrantyStatusSlug(status: string): string {
+  if (isBuiltinStatus(status)) return BUILTIN_STATUS_SLUG[status];
+  return (
+    status
+      .normalize('NFD')
+      .replace(/[̀-ͯ]/g, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'estado'
+  );
+}
+
+/**
+ * Filtro de estado de la lista, ademas de los estados puntuales: "tramite"
+ * (todo lo que no esta cerrado, la vista por defecto) y "todas".
+ */
+export const WARRANTY_STATUS_FILTER_OPEN = 'tramite';
+export const WARRANTY_STATUS_FILTER_ALL = 'todas';
+
 /**
  * A donde se puede pasar: una abierta se cierra o pasa a cualquier estado del
  * medio (y desde uno del medio vuelve a Recibida); una cerrada solo se reabre
@@ -253,12 +279,16 @@ export type WarrantySummary = z.infer<typeof warrantySummarySchema>;
 
 export const warrantyEventSchema = z.object({
   id: z.string(),
-  type: z.enum(['created', 'status', 'updated']),
+  /** 'file_tag': se le cambio la etiqueta a un archivo de la conversacion. */
+  type: z.enum(['created', 'status', 'updated', 'file_tag']),
   /** Texto y no enum: la actividad vieja puede traer estados retirados ('ready'). */
   fromStatus: z.string().nullable(),
   toStatus: z.string().nullable(),
   note: z.string().nullable(),
-  /** En 'updated': los campos que cambiaron ({ campo: [antes, ahora] }). */
+  /**
+   * En 'updated': los campos que cambiaron ({ campo: [antes, ahora] }). En
+   * 'file_tag': { messageId, file, from, to } (etiquetas; null = General).
+   */
   data: z.record(z.unknown()).nullable(),
   actorName: z.string(),
   createdAt: z.string(),
@@ -299,39 +329,91 @@ export const createWarrantyMessageSchema = z.object({
 });
 export type CreateWarrantyMessageInput = z.infer<typeof createWarrantyMessageSchema>;
 
-/**
- * Filtro de la lista: 'open' = todo lo que no esta cerrado (la vista de
- * trabajo), 'in_progress' = en cualquier estado del medio, 'all', o un estado
- * puntual (clave fija o nombre de uno agregado, p. ej. "En reparación").
- */
-export const warrantyListFilterSchema = z.string().trim().min(1).max(60);
-export type WarrantyListFilter = string;
+/** Cambiar la etiqueta de un archivo ya enviado (null = General). Queda en la actividad. */
+export const updateWarrantyFileTagSchema = z.object({
+  tag: warrantyFileTagSchema.nullable(),
+});
+export type UpdateWarrantyFileTagInput = z.infer<typeof updateWarrantyFileTagSchema>;
 
+/** Valores de un filtro: uno o varios (?store=A&store=B). */
+const multi = (max: number) =>
+  z
+    .union([z.string(), z.array(z.string())])
+    .optional()
+    .transform((v) =>
+      (v === undefined ? [] : Array.isArray(v) ? v : [v])
+        .map((s) => s.trim().slice(0, max))
+        .filter(Boolean)
+        .slice(0, 40),
+    );
+
+/** Sin responsable / sin proveedor, en los filtros de esos campos. */
+export const WARRANTY_FILTER_NONE = 'ninguno';
+
+/**
+ * Filtros de la lista. `status`: "tramite" (por defecto: lo que no esta
+ * cerrado), "todas", o estados puntuales por su slug ("recibida", "proveedor",
+ * "en-reparacion", "cerrada"). `from`/`to`: rango de RECEPCION (ISO).
+ */
 export const listWarrantiesQuerySchema = z.object({
-  status: warrantyListFilterSchema.default('open'),
+  status: multi(60),
   q: z.string().trim().max(100).optional(),
-  store: z.string().trim().max(80).optional(),
+  from: z.string().trim().max(40).optional(),
+  to: z.string().trim().max(40).optional(),
+  /** Ids de responsable (o "ninguno"). */
+  assignee: multi(60),
+  store: multi(80),
+  /** Proveedores (o "ninguno"). */
+  supplier: multi(120),
+  brand: multi(60),
+  /** Motivos de cierre (clave fija o texto del agregado). */
+  resolution: multi(60),
   page: z.coerce.number().int().min(1).default(1),
   limit: z.coerce.number().int().min(1).max(100).default(50),
 });
 export type ListWarrantiesQuery = z.infer<typeof listWarrantiesQuerySchema>;
+
+/** Una opcion de filtro con cuantas garantias tiene. */
+export const warrantyFacetOptionSchema = z.object({
+  value: z.string(),
+  label: z.string(),
+  count: z.number().int(),
+});
+export type WarrantyFacetOption = z.infer<typeof warrantyFacetOptionSchema>;
 
 export const warrantyListResponseSchema = z.object({
   items: z.array(warrantySummarySchema),
   total: z.number().int(),
   page: z.number().int(),
   totalPages: z.number().int(),
-  /** Cuantas hay en cada estado (con la busqueda y la tienda aplicadas). */
+  /** Cuantas hay en cada estado (con los demas filtros aplicados, no el de estado). */
   counts: z.object({
     received: z.number().int(),
     /** En cualquier estado del medio (proveedor, reparación...). */
     inProgress: z.number().int(),
     closed: z.number().int(),
-    /** Cada estado del medio que tiene garantias, "En proveedor" primero. */
-    stages: z.array(z.object({ value: z.string(), label: z.string(), count: z.number().int() })),
+    /** Abiertas con mas de 15 dias desde que se recibieron. */
+    overdue: z.number().int(),
+    /**
+     * Todos los estados en orden (Recibida, En proveedor, los agregados,
+     * Cerrada), aunque esten en 0. `value` = slug para el filtro.
+     */
+    statuses: z.array(warrantyFacetOptionSchema.extend({ status: z.string() })),
   }),
 });
 export type WarrantyListResponse = z.infer<typeof warrantyListResponseSchema>;
+
+/** Opciones de los filtros de la lista (lo que de verdad hay en las garantias). */
+export const warrantyFacetsSchema = z.object({
+  /** value = id del responsable o "ninguno". */
+  assignees: z.array(warrantyFacetOptionSchema),
+  stores: z.array(warrantyFacetOptionSchema),
+  /** value = proveedor o "ninguno". */
+  suppliers: z.array(warrantyFacetOptionSchema),
+  brands: z.array(warrantyFacetOptionSchema),
+  resolutions: z.array(warrantyFacetOptionSchema),
+});
+export type WarrantyFacets = z.infer<typeof warrantyFacetsSchema>;
 
 /** Valores ya usados, para sugerir al escribir (tiendas, marcas, proveedores...). */
 export const warrantySuggestionsSchema = z.object({

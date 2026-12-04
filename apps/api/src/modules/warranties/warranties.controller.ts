@@ -19,16 +19,19 @@ import {
   createWarrantySchema,
   createWarrantyStageSchema,
   listWarrantiesQuerySchema,
+  updateWarrantyFileTagSchema,
   updateWarrantySchema,
   warrantyStatusChangeSchema,
   type CreateWarrantyMessageInput,
   type CreateWarrantyResolutionInput,
   type CreateWarrantyStageInput,
   type ListWarrantiesQuery,
+  type UpdateWarrantyFileTagInput,
   type WarrantyAlegraCatalog,
   type WarrantyCustomer,
   type WarrantyCustomerInvoices,
   type WarrantyDetail,
+  type WarrantyFacets,
   type WarrantyInput,
   type WarrantyListResponse,
   type WarrantyMessage,
@@ -76,6 +79,12 @@ export class WarrantiesController {
   @Get('suggestions')
   async suggestions(): Promise<WarrantySuggestions> {
     return this.warranties.suggestions();
+  }
+
+  /** Opciones de los filtros de la lista (responsables, tiendas, proveedores...). */
+  @Get('facets')
+  async facets(): Promise<WarrantyFacets> {
+    return this.warranties.facets();
   }
 
   /** Proveedores de Alegra y una tienda por empresa (para los seleccionables). */
@@ -207,6 +216,17 @@ export class WarrantiesController {
     @CurrentUser() user: AuthContext,
   ): Promise<WarrantyMessage> {
     return this.warranties.postMessage(id, body.body, user);
+  }
+
+  /** Cambiar la etiqueta de un archivo ya enviado (queda en la actividad). */
+  @Patch(':id/messages/:messageId/tag')
+  async setFileTag(
+    @Param('id') id: string,
+    @Param('messageId') messageId: string,
+    @Body(new ZodValidationPipe(updateWarrantyFileTagSchema)) body: UpdateWarrantyFileTagInput,
+    @CurrentUser() user: AuthContext,
+  ): Promise<WarrantyMessage> {
+    return this.warranties.setFileTag(id, messageId, body.tag, user);
   }
 
   /** Un archivo (campo `file`) con su `tag` (recepcion | proveedor | cierre) y pie opcional. */
