@@ -1,6 +1,11 @@
-import { isIntermediateStatus, warrantyCanMove, warrantyStatusLabel } from '@smartlogistica/shared';
+import {
+  isIntermediateStatus,
+  warrantyCanMove,
+  warrantyStatusLabel,
+  warrantyStatusSlug,
+} from '@smartlogistica/shared';
 
-import { looksLikeDeviceId } from './warranties.service';
+import { looksLikeDeviceId, warrantyStatusFilter } from './warranties.service';
 import { matchWarranty } from './warranty-lookup.service';
 
 describe('garantias: estados del medio', () => {
@@ -96,5 +101,42 @@ describe('garantias: no radicar dos veces el mismo equipo', () => {
     const item = { serial: '490154203237518', imeis: ['490154203237518'], model: 'X' };
     expect(matchWarranty(rows, 'FEV7170', item)?.id).toBe('vieja-abierta');
     expect(matchWarranty([rows[0]!, rows[2]!], 'FEV7170', item)?.id).toBe('nueva-cerrada');
+  });
+});
+
+describe('garantias: filtro de estado de la lista', () => {
+  const known = ['received', 'at_supplier', 'En reparación', 'closed'];
+
+  it('el slug va sin tildes ni espacios; los fijos en espanol', () => {
+    expect(warrantyStatusSlug('received')).toBe('recibida');
+    expect(warrantyStatusSlug('at_supplier')).toBe('proveedor');
+    expect(warrantyStatusSlug('closed')).toBe('cerrada');
+    expect(warrantyStatusSlug('En reparación')).toBe('en-reparacion');
+    expect(warrantyStatusSlug('Esperando  repuesto!')).toBe('esperando-repuesto');
+  });
+
+  it('sin filtro o "tramite" = lo que no esta cerrado', () => {
+    expect(warrantyStatusFilter([], known)).toEqual({
+      where: { status: { not: 'closed' } },
+      mode: 'open',
+    });
+    expect(warrantyStatusFilter(['tramite'], known).mode).toBe('open');
+  });
+
+  it('"todas" no filtra; estados puntuales por slug', () => {
+    expect(warrantyStatusFilter(['todas'], known)).toEqual({ where: {}, mode: 'all' });
+    expect(warrantyStatusFilter(['recibida', 'en-reparacion'], known)).toEqual({
+      where: { status: { in: ['received', 'En reparación'] } },
+      mode: 'some',
+    });
+    expect(warrantyStatusFilter(['cerrada'], known).mode).toBe('closed');
+  });
+
+  it('las URLs viejas siguen sirviendo y un estado que ya no existe no trae nada', () => {
+    expect(warrantyStatusFilter(['open'], known).mode).toBe('open');
+    expect(warrantyStatusFilter(['in_progress'], known).where).toEqual({
+      status: { in: ['at_supplier', 'En reparación'] },
+    });
+    expect(warrantyStatusFilter(['ya-no-existe'], known).where).toEqual({ status: { in: [] } });
   });
 });

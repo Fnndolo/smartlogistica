@@ -23,6 +23,8 @@ export interface WarrantyUpload {
   warrantyNumber: number | null;
   file: File;
   tag: WarrantyFileTag | null;
+  /** Lo que se escribio al enviarlo (va como pie del archivo). */
+  caption: string | null;
   /** 0-100 mientras sube; en 100 el API lo esta guardando. */
   pct: number;
   state: 'queued' | 'uploading' | 'error';
@@ -71,17 +73,21 @@ export function uploadWarrantyFile(
 
 /**
  * Pone archivos en cola para una garantia. Los livianos primero: las fotos
- * aparecen enseguida en la conversacion y el video llega despues.
+ * aparecen enseguida en la conversacion y el video llega despues. `caption`
+ * (lo escrito al enviar) va con el ULTIMO archivo elegido, como en Pedidos.
  */
 export function enqueueWarrantyUploads(
   qc: QueryClient,
   warranty: { id: string; number?: number | null },
   files: File[],
   tag: WarrantyFileTag | null,
+  caption?: string | null,
 ): void {
   if (files.length === 0) return;
   queryClient = qc;
   const stamp = Date.now();
+  const last = files[files.length - 1];
+  const note = caption?.trim() || null;
   const added = [...files]
     .sort((a, b) => a.size - b.size)
     .map(
@@ -91,6 +97,7 @@ export function enqueueWarrantyUploads(
         warrantyNumber: warranty.number ?? null,
         file,
         tag,
+        caption: file === last ? note : null,
         pct: 0,
         state: 'queued',
         error: null,
@@ -124,8 +131,12 @@ async function pump(): Promise<void> {
       if (!next) break;
       patch(next.id, { state: 'uploading', pct: 0, error: null });
       try {
-        const msg = await uploadWarrantyFile(next.warrantyId, next.file, next.tag, (pct) =>
-          patch(next.id, { pct }),
+        const msg = await uploadWarrantyFile(
+          next.warrantyId,
+          next.file,
+          next.tag,
+          (pct) => patch(next.id, { pct }),
+          next.caption ?? undefined,
         );
         uploads = uploads.filter((u) => u.id !== next.id);
         emit();

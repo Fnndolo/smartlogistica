@@ -8,19 +8,26 @@ import {
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import {
+  WARRANTY_FILTER_NONE,
   WARRANTY_RESOLUTION_LABEL,
+  WARRANTY_STATUS_FILTER_ALL,
+  WARRANTY_STATUS_FILTER_OPEN,
   WARRANTY_STATUS_LABEL,
+  isIntermediateStatus,
   warrantyBuiltinResolutionSchema,
   warrantyBuiltinStatusSchema,
   warrantyCanMove,
   warrantyFileTagSchema,
   warrantyResolutionLabel,
   warrantyStatusLabel,
+  warrantyStatusSlug,
   type ListWarrantiesQuery,
   type WarrantyBuiltinResolution,
   type WarrantyBuiltinStatus,
   type WarrantyDetail,
   type WarrantyEvent as WarrantyEventDto,
+  type WarrantyFacetOption,
+  type WarrantyFacets,
   type WarrantyFileTag,
   type WarrantyInput,
   type WarrantyListResponse,
@@ -130,8 +137,62 @@ function fold(value: string): string {
  * lista ("open", "En trámite"...) o con los pasos fijos del ciclo.
  */
 const RESERVED_STAGE_NAMES = new Set(
-  ['open', 'all', 'in_progress', 'ready', 'en tramite', 'todas', 'en proceso'].map(fold),
+  [
+    'open',
+    'all',
+    'in_progress',
+    'ready',
+    'tramite',
+    'en tramite',
+    'todas',
+    'en proceso',
+    'recibida',
+    'recibidas',
+    'proveedor',
+    'cerrada',
+    'cerradas',
+  ].map(fold),
 );
+
+/** Abiertas con mas de estos dias se cuentan como atrasadas (el semaforo rojo). */
+const OVERDUE_DAYS = 15;
+
+/** Donde mira la busqueda de la lista (cada palabra, en cualquiera de estos). */
+const SEARCH_FIELDS = [
+  'customerName',
+  'customerDocument',
+  'customerPhone',
+  'customerEmail',
+  'city',
+  'store',
+  'brand',
+  'model',
+  'serial',
+  'invoiceNumber',
+  'supplier',
+  'reason',
+  'physicalCondition',
+  'comments',
+  'assigneeName',
+  'createdByName',
+  'closureNote',
+  'status',
+  'resolution',
+] as const;
+
+/** Filtros de estado de antes (URLs guardadas): siguen sirviendo. */
+const LEGACY_STATUS_FILTER: Record<string, string> = {
+  open: WARRANTY_STATUS_FILTER_OPEN,
+  all: WARRANTY_STATUS_FILTER_ALL,
+  in_progress: 'en-proceso',
+};
+
+/** Fecha ISO de un filtro; invalida = sin filtro. */
+function parseDate(value: string | undefined): Date | null {
+  if (!value) return null;
+  const d = new Date(value);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
 
 /** "#0198": el radicado con 4 digitos, como en la lista. */
 function radicado(n: number): string {
@@ -150,6 +211,35 @@ export function looksLikeDeviceId(serial: string): boolean {
 /** Referencia corta a una garantia (para avisar que el equipo ya tiene una). */
 export function toWarrantyRef(r: { id: string; number: number; status: string }): WarrantyRef {
   return { id: r.id, number: r.number, status: r.status, open: r.status !== 'closed' };
+}
+
+/**
+ * El filtro de estado: "tramite" (por defecto, lo que no esta cerrado),
+ * "todas", o estados puntuales por su slug. Un slug que ya no existe no trae
+ * nada (mejor una lista vacia con el filtro a la vista que todo mezclado).
+ */
+export function warrantyStatusFilter(
+  tokensRaw: string[],
+  known: string[],
+): { where: Prisma.WarrantyWhereInput; mode: 'open' | 'all' | 'closed' | 'some' } {
+  const tokens = tokensRaw.map((t) => LEGACY_STATUS_FILTER[t] ?? t);
+  if (tokens.includes(WARRANTY_STATUS_FILTER_ALL)) return { where: {}, mode: 'all' };
+  const picked = new Set<string>();
+  for (const s of known) {
+    if (tokens.includes(warrantyStatusSlug(s)) || tokens.includes(s)) picked.add(s);
+    if (tokens.includes('en-proceso') && isIntermediateStatus(s)) picked.add(s);
+  }
+  if (picked.size === 0) {
+    const onlyOpen = tokens.every((t) => t === WARRANTY_STATUS_FILTER_OPEN);
+    return onlyOpen
+      ? { where: { status: { not: 'closed' } }, mode: 'open' }
+      : { where: { status: { in: [] } }, mode: 'some' };
+  }
+  const list = [...picked];
+  return {
+    where: { status: { in: list } },
+    mode: list.length === 1 && list[0] === 'closed' ? 'closed' : 'some',
+  };
 }
 
 /** Content-Disposition `inline` con el nombre original (acentos incluidos). */
@@ -181,48 +271,56 @@ export class WarrantiesService {
 
   async list(query: ListWarrantiesQuery): Promise<WarrantyListResponse> {
     const { prisma } = getTenantContext();
+    const base = this.filterWhere(query);
 
-    const base: Prisma.WarrantyWhereInput = {};
-    if (query.store) base.store = query.store;
-    if (query.q) {
-      const q = query.q;
-      const contains = { contains: q, mode: 'insensitive' as const };
-      base.OR = [
-        { customerName: contains },
-        { customerDocument: contains },
-        { customerPhone: contains },
-        { serial: contains },
-        { invoiceNumber: contains },
-        { brand: contains },
-        { model: contains },
-        // "#198" o "198" = el radicado.
-        ...(/^#?\d{1,7}$/.test(q) ? [{ number: Number(q.replace('#', '')) }] : []),
-      ];
-    }
+    // Los conteos por estado llevan los DEMAS filtros (no el de estado): asi el
+    // filtro de estado dice cuantas hay en cada uno con lo que se esta viendo.
+    const overdueCutoff = new Date(Date.now() - (OVERDUE_DAYS + 1) * 86_400_000);
+    const [grouped, stageOptions, overdue] = await Promise.all([
+      prisma.warranty.groupBy({ by: ['status'], where: base, _count: { _all: true } }),
+      prisma.warrantyStageOption.findMany({
+        orderBy: { createdAt: 'asc' },
+        select: { label: true },
+      }),
+      prisma.warranty.count({
+        where: {
+          AND: [base, { status: { not: 'closed' } }, { receivedAt: { lte: overdueCutoff } }],
+        },
+      }),
+    ]);
 
-    // 'open' = no cerradas; 'in_progress' = en un estado del medio; si no, el
-    // estado puntual (clave fija o el nombre de uno agregado).
-    const statusWhere: Prisma.WarrantyWhereInput =
-      query.status === 'open'
-        ? { status: { not: 'closed' } }
-        : query.status === 'all'
-          ? {}
-          : query.status === 'in_progress'
-            ? { status: { notIn: ['received', 'closed'] } }
-            : { status: query.status };
-    const where: Prisma.WarrantyWhereInput = { ...base, ...statusWhere };
+    const byStatus = new Map<string, number>();
+    for (const g of grouped) byStatus.set(g.status, g._count._all);
+    // Recibida, "En proveedor", los agregados en su orden, los que ya no estan
+    // en la lista (se quitaron pero alguna garantia sigue ahi) y Cerrada. Todos
+    // salen aunque esten en 0: lo que el equipo crea se puede filtrar ya.
+    const middle = ['at_supplier', ...stageOptions.map((o) => o.label)];
+    const leftovers = [...byStatus.keys()]
+      .filter((s) => s !== 'received' && s !== 'closed' && !middle.includes(s))
+      .sort((a, b) => a.localeCompare(b, 'es'));
+    const ordered = ['received', ...middle, ...leftovers, 'closed'];
+    const statuses = ordered.map((s) => ({
+      status: s,
+      value: warrantyStatusSlug(s),
+      label: warrantyStatusLabel(s),
+      count: byStatus.get(s) ?? 0,
+    }));
+
+    const filter = warrantyStatusFilter(query.status, ordered);
+    const where: Prisma.WarrantyWhereInput = { AND: [base, filter.where] };
 
     // Las abiertas, de la MAS VIEJA a la mas nueva: la que lleva mas dias es la
-    // que hay que mover primero. Cerradas (o todas), la mas reciente arriba.
+    // que hay que mover primero. Cerradas, la ultima cerrada arriba; todas, la
+    // mas reciente arriba.
     const orderBy: Prisma.WarrantyOrderByWithRelationInput[] =
-      query.status === 'closed'
+      filter.mode === 'closed'
         ? [{ closedAt: 'desc' }, { number: 'desc' }]
-        : query.status === 'all'
+        : filter.mode === 'all'
           ? [{ receivedAt: 'desc' }, { number: 'desc' }]
           : [{ receivedAt: 'asc' }, { number: 'asc' }];
 
     const skip = (query.page - 1) * query.limit;
-    const [rows, total, grouped, stageOptions] = await Promise.all([
+    const [rows, total] = await Promise.all([
       prisma.warranty.findMany({
         where,
         orderBy,
@@ -231,42 +329,144 @@ export class WarrantiesService {
         include: { _count: { select: { messages: { where: { kind: 'file' } } } } },
       }),
       prisma.warranty.count({ where }),
-      prisma.warranty.groupBy({ by: ['status'], where: base, _count: { _all: true } }),
-      prisma.warrantyStageOption.findMany({
-        orderBy: { createdAt: 'asc' },
-        select: { label: true },
-      }),
     ]);
 
     let received = 0;
     let closed = 0;
     let inProgress = 0;
-    const byStage = new Map<string, number>();
-    for (const g of grouped) {
-      const n = g._count._all;
-      if (g.status === 'received') received += n;
-      else if (g.status === 'closed') closed += n;
-      else {
-        inProgress += n;
-        byStage.set(g.status, (byStage.get(g.status) ?? 0) + n);
-      }
+    for (const [s, n] of byStatus) {
+      if (s === 'received') received += n;
+      else if (s === 'closed') closed += n;
+      else inProgress += n;
     }
-    // "En proveedor" primero, luego los agregados en su orden y al final los
-    // que ya no estan en la lista (se quitaron pero alguna garantia sigue ahi).
-    // Todos salen aunque esten en 0: lo que el equipo crea se puede filtrar ya.
-    const order = ['at_supplier', ...stageOptions.map((o) => o.label)];
-    for (const s of order) if (!byStage.has(s)) byStage.set(s, 0);
-    const rank = (s: string) => (order.includes(s) ? order.indexOf(s) : order.length);
-    const stages = [...byStage.entries()]
-      .sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b, 'es'))
-      .map(([value, count]) => ({ value, label: warrantyStatusLabel(value), count }));
 
     return {
       items: rows.map((r) => this.toSummary(r, r._count.messages)),
       total,
       page: query.page,
       totalPages: Math.max(1, Math.ceil(total / query.limit)),
-      counts: { received, inProgress, closed, stages },
+      counts: { received, inProgress, closed, overdue, statuses },
+    };
+  }
+
+  /**
+   * Todos los filtros menos el de estado. La busqueda mira TODO (cliente,
+   * cedula, telefono, correo, ciudad, tienda, equipo, IMEI, factura, proveedor,
+   * motivo, responsable, quien radico...): cada palabra tiene que aparecer en
+   * algun campo ("juan iphone" = de Juan y un iPhone).
+   */
+  private filterWhere(query: ListWarrantiesQuery): Prisma.WarrantyWhereInput {
+    const and: Prisma.WarrantyWhereInput[] = [];
+
+    const words = (query.q ?? '').split(/\s+/).filter(Boolean).slice(0, 6);
+    for (const word of words) {
+      const contains = { contains: word, mode: 'insensitive' as const };
+      and.push({
+        OR: [
+          ...SEARCH_FIELDS.map((f) => ({ [f]: contains }) as Prisma.WarrantyWhereInput),
+          // "#198" o "198" = el radicado.
+          ...(/^#?\d{1,7}$/.test(word) ? [{ number: Number(word.replace('#', '')) }] : []),
+        ],
+      });
+    }
+
+    const from = parseDate(query.from);
+    const to = parseDate(query.to);
+    if (from || to) {
+      and.push({ receivedAt: { ...(from ? { gte: from } : {}), ...(to ? { lte: to } : {}) } });
+    }
+
+    const withNone = (field: 'assigneeId' | 'supplier', values: string[]) => {
+      if (values.length === 0) return;
+      const some = values.filter((v) => v !== WARRANTY_FILTER_NONE);
+      const none = values.includes(WARRANTY_FILTER_NONE);
+      and.push({
+        OR: [
+          ...(some.length > 0 ? [{ [field]: { in: some } } as Prisma.WarrantyWhereInput] : []),
+          ...(none ? [{ [field]: null } as Prisma.WarrantyWhereInput] : []),
+        ],
+      });
+    };
+    withNone('assigneeId', query.assignee);
+    withNone('supplier', query.supplier);
+    if (query.store.length > 0) and.push({ store: { in: query.store } });
+    if (query.brand.length > 0) and.push({ brand: { in: query.brand } });
+    if (query.resolution.length > 0) and.push({ resolution: { in: query.resolution } });
+
+    return and.length > 0 ? { AND: and } : {};
+  }
+
+  /**
+   * Opciones de los filtros: los responsables, tiendas, proveedores, marcas y
+   * motivos de cierre que de verdad hay en las garantias, con cuantas tiene cada
+   * uno (los mas usados primero).
+   */
+  async facets(): Promise<WarrantyFacets> {
+    const { prisma } = getTenantContext();
+    const [assigneeRows, storeRows, supplierRows, brandRows, resolutionRows] = await Promise.all([
+      prisma.warranty.groupBy({ by: ['assigneeId', 'assigneeName'], _count: { _all: true } }),
+      prisma.warranty.groupBy({ by: ['store'], _count: { _all: true } }),
+      prisma.warranty.groupBy({ by: ['supplier'], _count: { _all: true } }),
+      prisma.warranty.groupBy({ by: ['brand'], _count: { _all: true } }),
+      prisma.warranty.groupBy({
+        by: ['resolution'],
+        where: { status: 'closed' },
+        _count: { _all: true },
+      }),
+    ]);
+    const byCount = (a: WarrantyFacetOption, b: WarrantyFacetOption) =>
+      b.count - a.count || a.label.localeCompare(b.label, 'es');
+
+    // Un responsable puede salir con dos nombres (se lo cambio): se junta por id.
+    const people = new Map<string, WarrantyFacetOption>();
+    let unassigned = 0;
+    for (const r of assigneeRows) {
+      if (!r.assigneeId) {
+        unassigned += r._count._all;
+        continue;
+      }
+      const prev = people.get(r.assigneeId);
+      people.set(r.assigneeId, {
+        value: r.assigneeId,
+        label: prev?.label || r.assigneeName?.trim() || 'Sin nombre',
+        count: (prev?.count ?? 0) + r._count._all,
+      });
+    }
+    const assignees = [...people.values()].sort(byCount);
+    if (unassigned > 0) {
+      assignees.push({ value: WARRANTY_FILTER_NONE, label: 'Sin responsable', count: unassigned });
+    }
+
+    const plain = (
+      rows: Array<{ _count: { _all: number } } & Record<string, unknown>>,
+      field: string,
+    ) =>
+      rows
+        .map((r) => ({ value: r[field], count: r._count._all }))
+        .filter(
+          (r): r is { value: string; count: number } =>
+            typeof r.value === 'string' && r.value.trim().length > 0,
+        )
+        .map((r) => ({ value: r.value, label: r.value, count: r.count }))
+        .sort(byCount);
+
+    const suppliers = plain(supplierRows, 'supplier');
+    const noSupplier = supplierRows
+      .filter((r) => !r.supplier?.trim())
+      .reduce((n, r) => n + r._count._all, 0);
+    if (noSupplier > 0) {
+      suppliers.push({ value: WARRANTY_FILTER_NONE, label: 'Sin proveedor', count: noSupplier });
+    }
+
+    return {
+      assignees,
+      stores: plain(storeRows, 'store'),
+      suppliers,
+      brands: plain(brandRows, 'brand'),
+      resolutions: plain(resolutionRows, 'resolution').map((o) => ({
+        ...o,
+        label: warrantyResolutionLabel(o.value) ?? o.value,
+      })),
     };
   }
 
@@ -831,6 +1031,49 @@ export class WarrantiesService {
     await prisma.warranty.update({ where: { id }, data: { updatedAt: new Date() } });
     await this.announce(id);
     return this.toMessage(msg);
+  }
+
+  /**
+   * Cambia la etiqueta de un archivo ya enviado (Recepción, Entrega a
+   * proveedor, Soporte de cierre o General). Queda en la actividad: quien, que
+   * archivo, de que etiqueta a cual.
+   */
+  async setFileTag(
+    id: string,
+    messageId: string,
+    tag: WarrantyFileTag | null,
+    auth: AuthContext,
+  ): Promise<WarrantyMessageDto> {
+    const { prisma } = getTenantContext();
+    const msg = await prisma.warrantyMessage.findFirst({
+      where: { id: messageId, warrantyId: id },
+    });
+    if (!msg) throw new NotFoundException('Ese archivo no está en la garantía.');
+    if (msg.kind !== 'file') throw new BadRequestException('Solo los archivos llevan etiqueta.');
+    const from = (msg.tag as WarrantyFileTag | null) ?? null;
+    if (from === tag) return this.toMessage(msg);
+
+    const [updated] = await prisma.$transaction([
+      prisma.warrantyMessage.update({ where: { id: messageId }, data: { tag } }),
+      prisma.warrantyEvent.create({
+        data: {
+          warrantyId: id,
+          type: 'file_tag',
+          note: null,
+          data: {
+            messageId,
+            file: msg.attachmentName ?? 'archivo',
+            from,
+            to: tag,
+          } as Prisma.InputJsonValue,
+          actorId: auth.userId,
+          actorName: displayName(auth),
+        },
+      }),
+      prisma.warranty.update({ where: { id }, data: { updatedAt: new Date() } }),
+    ]);
+    await this.announce(id);
+    return this.toMessage(updated);
   }
 
   // === Helpers ===
