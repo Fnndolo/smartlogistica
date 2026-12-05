@@ -25,10 +25,19 @@ export interface WarrantyUpload {
   tag: WarrantyFileTag | null;
   /** Lo que se escribio al enviarlo (va como pie del archivo). */
   caption: string | null;
+  /** Menciones del pie (@, @todos, 📢@Nombre): avisan como cualquier mensaje. */
+  mentions: WarrantyCaptionMentions | null;
   /** 0-100 mientras sube; en 100 el API lo esta guardando. */
   pct: number;
   state: 'queued' | 'uploading' | 'error';
   error: string | null;
+}
+
+/** Menciones que viajan con el pie de un archivo. */
+export interface WarrantyCaptionMentions {
+  mentions: string[];
+  mentionAll: boolean;
+  superMentions: string[];
 }
 
 let uploads: WarrantyUpload[] = [];
@@ -59,11 +68,20 @@ export function uploadWarrantyFile(
   tag: WarrantyFileTag | null,
   onProgress?: (pct: number) => void,
   caption?: string,
+  mentions?: WarrantyCaptionMentions | null,
 ): Promise<WarrantyMessage> {
   const fd = new FormData();
   fd.append('file', file);
   if (tag) fd.append('tag', tag);
-  if (caption) fd.append('caption', caption);
+  if (caption) {
+    fd.append('caption', caption);
+    // Multipart solo trae texto: las listas viajan como JSON.
+    if (mentions?.mentions.length) fd.append('mentions', JSON.stringify(mentions.mentions));
+    if (mentions?.mentionAll) fd.append('mentionAll', 'true');
+    if (mentions?.superMentions.length) {
+      fd.append('superMentions', JSON.stringify(mentions.superMentions));
+    }
+  }
   return api.uploadWithProgress<WarrantyMessage>(
     `/v1/warranties/${warrantyId}/attachments`,
     fd,
@@ -82,6 +100,7 @@ export function enqueueWarrantyUploads(
   files: File[],
   tag: WarrantyFileTag | null,
   caption?: string | null,
+  mentions?: WarrantyCaptionMentions | null,
 ): void {
   if (files.length === 0) return;
   queryClient = qc;
@@ -98,6 +117,7 @@ export function enqueueWarrantyUploads(
         file,
         tag,
         caption: file === last ? note : null,
+        mentions: file === last && note ? (mentions ?? null) : null,
         pct: 0,
         state: 'queued',
         error: null,
@@ -137,6 +157,7 @@ async function pump(): Promise<void> {
           next.tag,
           (pct) => patch(next.id, { pct }),
           next.caption ?? undefined,
+          next.mentions,
         );
         uploads = uploads.filter((u) => u.id !== next.id);
         emit();

@@ -1568,11 +1568,12 @@ export class OrdersService implements OnModuleInit {
     const order = await this.loadAccessibleOrder(orderId, auth);
     const { prisma } = getTenantContext();
     const mentionAll = input.mentionAll === true;
-    const { mentions, superRecipients } = await this.resolveMentions(
+    const { mentions, superRecipients, personalSupers } = await this.resolveMentions(
       order,
       input.mentions,
       mentionAll,
       auth,
+      input.superMentions,
     );
     const replyTo = await this.resolveReplyTo(orderId, input.replyToId);
     const msg = await prisma.orderMessage.create({
@@ -1589,6 +1590,7 @@ export class OrdersService implements OnModuleInit {
     await this.announceMessage(order, msg, {
       mentions,
       superRecipients,
+      personalSupers,
       mentionAll,
       replyTo,
       preview: input.body ?? '',
@@ -1602,15 +1604,26 @@ export class OrdersService implements OnModuleInit {
    * destinatarios todos los que ven todas las sedes (admins y gestores) + los
    * operadores con acceso a la sede del pedido (nunca el autor): asi cuentan en
    * /mentions y en no-leidos, y ademas reciben su alerta persistente.
+   *
+   * SUPER MENCION INDIVIDUAL (📢@Nombre): la misma alerta, pero solo a las
+   * personas nombradas asi (validas y que no sean el autor). Tambien cuentan
+   * como mencion normal.
    */
   private async resolveMentions(
     order: { warehouseId: string | null },
     requested: string[] | undefined,
     mentionAll: boolean,
     auth: AuthContext,
-  ): Promise<{ mentions: string[]; superRecipients: string[] }> {
+    superRequested?: string[],
+  ): Promise<{ mentions: string[]; superRecipients: string[]; personalSupers: string[] }> {
     const { tenantId, prisma } = getTenantContext();
-    let mentions = await this.validMentions(tenantId, requested);
+    const valid = new Set(
+      await this.validMentions(tenantId, [...(requested ?? []), ...(superRequested ?? [])]),
+    );
+    let mentions = [...new Set((requested ?? []).filter((id) => valid.has(id)))];
+    const personalSupers = [
+      ...new Set((superRequested ?? []).filter((id) => valid.has(id) && id !== auth.userId)),
+    ];
     let superRecipients: string[] = [];
     if (mentionAll) {
       const memberships = await this.control.membership.findMany({
@@ -1634,7 +1647,11 @@ export class OrdersService implements OnModuleInit {
         .map((m) => m.userId);
       mentions = [...new Set([...mentions, ...superRecipients])];
     }
-    return { mentions, superRecipients };
+    if (personalSupers.length > 0) {
+      mentions = [...new Set([...mentions, ...personalSupers])];
+      superRecipients = [...new Set([...superRecipients, ...personalSupers])];
+    }
+    return { mentions, superRecipients, personalSupers };
   }
 
   /** La cita solo vale si el mensaje citado es de ESTE pedido. */
@@ -1661,7 +1678,10 @@ export class OrdersService implements OnModuleInit {
     msg: { id: string; kind: string; createdAt: Date },
     opts: {
       mentions: string[];
+      /** Todos los que reciben alerta de super mencion (@todos y 📢@Nombre). */
       superRecipients: string[];
+      /** Los nombrados con 📢 (su alerta dice "te hizo una super mencion"). */
+      personalSupers: string[];
       mentionAll: boolean;
       replyTo: { id: string; authorId: string } | null;
       /** Texto del aviso: el cuerpo, o el pie de foto, o "📷 Foto". */
@@ -1670,13 +1690,14 @@ export class OrdersService implements OnModuleInit {
     },
   ): Promise<void> {
     const { tenantId, prisma } = getTenantContext();
-    const { mentions, superRecipients, mentionAll, replyTo, auth } = opts;
+    const { mentions, superRecipients, personalSupers, mentionAll, replyTo, auth } = opts;
     const orderId = order.id;
+    const personal = new Set(personalSupers);
     // Alertas de SUPER MENCION: una fila por destinatario. Persisten hasta que
     // cada quien la cierre — el que no esta en la plataforma la ve al volver.
     // Va ANTES del aviso en vivo (el "ya lo vi" del receptor no puede llegar
     // antes que la fila) y es best-effort: el mensaje ya se guardo.
-    if (mentionAll && superRecipients.length > 0) {
+    if (superRecipients.length > 0) {
       try {
         await prisma.superMentionAlert.createMany({
           data: superRecipients.map((userId) => ({
@@ -1685,6 +1706,7 @@ export class OrdersService implements OnModuleInit {
             userId,
             authorName: displayName(auth),
             preview: opts.preview.slice(0, 140),
+            scope: personal.has(userId) ? 'personal' : 'all',
           })),
         });
       } catch (err) {
@@ -1743,7 +1765,11 @@ export class OrdersService implements OnModuleInit {
       replyToAuthorId: replyTo?.authorId ?? null,
       participantIds: participants,
       feedUserIds,
-      superMention: mentionAll,
+      // Alerta modal + sonido: superMentionIds dice A QUIEN (@todos y 📢);
+      // personalSuperIds, a quien lo nombraron a el solo.
+      superMention: superRecipients.length > 0,
+      superMentionIds: superRecipients,
+      personalSuperIds: personalSupers,
       createdAt: msg.createdAt.toISOString(),
     });
     // Quien escribe obviamente ya "leyo" el hilo -> marcar leido para no contarse a si mismo.
@@ -1768,23 +1794,37 @@ export class OrdersService implements OnModuleInit {
         )?.name ?? 'PEDIDOS GENERALES')
       : 'PEDIDOS GENERALES';
     const mentioned = new Set(mentions.filter((id) => id !== auth.userId));
+    const supers = new Set(superRecipients);
     const others = new Set(
       [...participants, replyTo?.authorId ?? '']
         .filter(Boolean)
         .filter((id) => id !== auth.userId && !mentioned.has(id)),
     );
     void Promise.all([
-      this.push.sendToUsers([...mentioned], {
-        title: mentionAll
-          ? `📢 SÚPER MENCIÓN · ${sede} · ${order.customerName}`
-          : `${sede} · ${order.customerName}`,
-        body: preview,
-        url,
-        author: displayName(auth),
-        msg: preview,
-        customer: order.customerName,
-        sede,
-      }),
+      this.push.sendToUsers(
+        [...mentioned].filter((id) => supers.has(id)),
+        {
+          title: `📢 SÚPER MENCIÓN · ${sede} · ${order.customerName}`,
+          body: preview,
+          url,
+          author: displayName(auth),
+          msg: preview,
+          customer: order.customerName,
+          sede,
+        },
+      ),
+      this.push.sendToUsers(
+        [...mentioned].filter((id) => !supers.has(id)),
+        {
+          title: `${sede} · ${order.customerName}`,
+          body: preview,
+          url,
+          author: displayName(auth),
+          msg: preview,
+          customer: order.customerName,
+          sede,
+        },
+      ),
       this.push.sendToUsers([...others], {
         title: `${sede} · ${order.customerName}`,
         body: preview,
@@ -1903,7 +1943,10 @@ export class OrdersService implements OnModuleInit {
     return this.toMessage(fresh, auth.userId);
   }
 
-  /** Alertas de SUPER MENCION sin cerrar para el usuario (se muestran al volver). */
+  /**
+   * Alertas de SUPER MENCION sin cerrar para el usuario (se muestran al
+   * volver): de pedidos y de garantias, @todos o personales (📢@Nombre).
+   */
   async pendingSuperMentions(auth: AuthContext): Promise<SuperMentionAlertDto[]> {
     const { prisma } = getTenantContext();
     const rows = await prisma.superMentionAlert.findMany({
@@ -1915,35 +1958,72 @@ export class OrdersService implements OnModuleInit {
       },
     });
     if (rows.length === 0) return [];
-    const orderIds = [...new Set(rows.map((r) => r.orderId))];
-    const invoiced = new Set(
-      (
-        await prisma.orderEvent.findMany({
-          where: {
-            orderId: { in: orderIds },
-            type: { in: [...FINALIZED_EVENTS, 'vtex_invoiced_external'] },
-          },
-          select: { orderId: true },
-          distinct: ['orderId'],
-        })
-      ).map((e) => e.orderId),
-    );
-    return rows.map((r) => ({
-      id: r.id,
-      orderId: r.orderId,
-      messageId: r.messageId,
-      externalId: r.order.externalId,
-      customerName: r.order.customerName,
-      warehouseId: r.order.warehouseId,
-      stage: r.order.warehouseId
-        ? invoiced.has(r.orderId)
-          ? ('invoiced' as const)
-          : ('pending' as const)
-        : ('general' as const),
-      authorName: r.authorName,
-      preview: r.preview,
-      createdAt: r.createdAt.toISOString(),
-    }));
+    const orderIds = [...new Set(rows.map((r) => r.orderId).filter((id): id is string => !!id))];
+    const warrantyIds = [
+      ...new Set(rows.map((r) => r.warrantyId).filter((id): id is string => !!id)),
+    ];
+    const [invoicedRows, warranties] = await Promise.all([
+      orderIds.length > 0
+        ? prisma.orderEvent.findMany({
+            where: {
+              orderId: { in: orderIds },
+              type: { in: [...FINALIZED_EVENTS, 'vtex_invoiced_external'] },
+            },
+            select: { orderId: true },
+            distinct: ['orderId'],
+          })
+        : Promise.resolve([] as Array<{ orderId: string }>),
+      // Consulta aparte (no include): donde aun no existen las garantias, las
+      // alertas de pedidos siguen funcionando.
+      warrantyIds.length > 0
+        ? prisma.warranty.findMany({
+            where: { id: { in: warrantyIds } },
+            select: { id: true, number: true, customerName: true },
+          })
+        : Promise.resolve([] as Array<{ id: string; number: number; customerName: string }>),
+    ]);
+    const invoiced = new Set(invoicedRows.map((e) => e.orderId));
+    const warrantyById = new Map(warranties.map((w) => [w.id, w]));
+
+    const out: SuperMentionAlertDto[] = [];
+    for (const r of rows) {
+      const scope = r.scope === 'personal' ? ('personal' as const) : ('all' as const);
+      const base = {
+        id: r.id,
+        messageId: r.messageId,
+        authorName: r.authorName,
+        preview: r.preview,
+        scope,
+        createdAt: r.createdAt.toISOString(),
+      };
+      if (r.warrantyId) {
+        const w = warrantyById.get(r.warrantyId);
+        if (!w) continue;
+        out.push({
+          ...base,
+          source: 'warranty',
+          warrantyId: w.id,
+          orderId: '',
+          externalId: `#${String(w.number).padStart(4, '0')}`,
+          customerName: w.customerName,
+          warehouseId: null,
+          stage: 'general',
+        });
+        continue;
+      }
+      if (!r.orderId || !r.order) continue;
+      out.push({
+        ...base,
+        source: 'order',
+        warrantyId: null,
+        orderId: r.orderId,
+        externalId: r.order.externalId,
+        customerName: r.order.customerName,
+        warehouseId: r.order.warehouseId,
+        stage: r.order.warehouseId ? (invoiced.has(r.orderId) ? 'invoiced' : 'pending') : 'general',
+      });
+    }
+    return out;
   }
 
   /** Cierra (ack) las alertas de super mencion del usuario para esos mensajes. */
@@ -2167,6 +2247,8 @@ export class OrdersService implements OnModuleInit {
       body: m.body ?? messagePreview(m.kind, m.body),
       createdAt: m.createdAt.toISOString(),
       unread: m.createdAt.getTime() > (lastRead.get(m.orderId) ?? 0),
+      source: 'order' as const,
+      warrantyId: null,
     }));
   }
 
@@ -2492,7 +2574,12 @@ export class OrdersService implements OnModuleInit {
     file: { buffer: Buffer; mimetype: string; originalname?: string },
     auth: AuthContext,
     caption?: string,
-    extras: { mentions?: string[]; mentionAll?: boolean; replyToId?: string } = {},
+    extras: {
+      mentions?: string[];
+      mentionAll?: boolean;
+      superMentions?: string[];
+      replyToId?: string;
+    } = {},
   ): Promise<OrderMessageDto> {
     const order = await this.loadAccessibleOrder(orderId, auth);
     const { tenantId, prisma } = getTenantContext();
@@ -2515,9 +2602,13 @@ export class OrdersService implements OnModuleInit {
     // notifican, @todos es super mencion y puede responder citando.
     const text = caption?.trim().slice(0, 2000) || null;
     const mentionAll = Boolean(text) && extras.mentionAll === true;
-    const { mentions, superRecipients } = text
-      ? await this.resolveMentions(order, extras.mentions, mentionAll, auth)
-      : { mentions: [] as string[], superRecipients: [] as string[] };
+    const { mentions, superRecipients, personalSupers } = text
+      ? await this.resolveMentions(order, extras.mentions, mentionAll, auth, extras.superMentions)
+      : {
+          mentions: [] as string[],
+          superRecipients: [] as string[],
+          personalSupers: [] as string[],
+        };
     const replyTo = await this.resolveReplyTo(orderId, extras.replyToId);
 
     const msg = await prisma.orderMessage.create({
@@ -2539,6 +2630,7 @@ export class OrdersService implements OnModuleInit {
     await this.announceMessage(order, msg, {
       mentions,
       superRecipients,
+      personalSupers,
       mentionAll,
       replyTo,
       preview: text ?? attachmentLabel(mime, originalName),

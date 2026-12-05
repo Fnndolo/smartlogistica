@@ -34,6 +34,8 @@ import {
   isIntermediateStatus,
   warrantyResolutionLabel,
   warrantyStatusLabel,
+  type MemberSummary,
+  type MentionItem,
   type WarrantyAlegraCatalog,
   type WarrantyDetail,
   type WarrantyEvent,
@@ -53,8 +55,19 @@ import { compressImage } from '@/lib/compress-image';
 import { isAdmin } from '@/lib/rbac';
 import { cn, titleCaseName } from '@/lib/utils';
 
+import { setActiveChat } from '../orders/active-chat';
 import { ImageLightbox } from '../orders/image-lightbox';
-import { FileTagMenu, fileTagLabel } from './file-tag-menu';
+import { MentionDropdown, MentionText } from '../orders/mention-ui';
+import {
+  SUPER_MENTION_MARK,
+  activeMention,
+  matchMembers,
+  mentionName,
+  mentionsEveryone,
+  mentionsInText,
+  superMentionsInText,
+} from '../orders/mention-utils';
+import { FileTagChip, FileTagMenu, fileTagLabel, useFileTagMenu } from './file-tag-menu';
 import {
   discardWarrantyUpload,
   enqueueWarrantyUploads,
@@ -90,7 +103,16 @@ type Tab = 'conversacion' | 'detalle' | 'actividad';
  */
 type DialogMode = 'close' | 'move' | 'reopen';
 
-export function WarrantyDrawer({ id, onClose }: { id: string; onClose: () => void }) {
+export function WarrantyDrawer({
+  id,
+  onClose,
+  focusMessageId = null,
+}: {
+  id: string;
+  onClose: () => void;
+  /** Al abrir, saltar a ESTE mensaje (viene de una mencion) y resaltarlo. */
+  focusMessageId?: string | null;
+}) {
   const [shown, setShown] = useState(false);
 
   // Entrada con transicion + Esc cierra + scroll de atras bloqueado.
@@ -122,14 +144,22 @@ export function WarrantyDrawer({ id, onClose }: { id: string; onClose: () => voi
           shown ? 'translate-x-0' : 'translate-x-full',
         )}
       >
-        <DrawerContent key={id} id={id} onClose={onClose} />
+        <DrawerContent key={id} id={id} onClose={onClose} focusMessageId={focusMessageId} />
       </aside>
     </div>,
     document.body,
   );
 }
 
-function DrawerContent({ id, onClose }: { id: string; onClose: () => void }) {
+function DrawerContent({
+  id,
+  onClose,
+  focusMessageId,
+}: {
+  id: string;
+  onClose: () => void;
+  focusMessageId: string | null;
+}) {
   const me = useCurrentUser();
   const [tab, setTab] = useState<Tab>('conversacion');
   const [dialog, setDialog] = useState<DialogMode | null>(null);
@@ -145,6 +175,12 @@ function DrawerContent({ id, onClose }: { id: string; onClose: () => void }) {
     queryFn: () => api.get<WarrantyMessage[]>(`/v1/warranties/${id}/messages`),
     staleTime: 0,
   });
+
+  // Llega una mencion de ESTA garantia con el panel abierto en otra pestaña:
+  // se vuelve a la conversacion para saltar al mensaje.
+  useEffect(() => {
+    if (focusMessageId) setTab('conversacion');
+  }, [focusMessageId]);
 
   // Esc: primero cierra el dialogo de estado/edicion; si no hay, el panel.
   // defaultPrevented = ya lo uso el visor de fotos (o un menu) de adentro.
@@ -290,6 +326,8 @@ function DrawerContent({ id, onClose }: { id: string; onClose: () => void }) {
             messages={messages}
             loading={loadingMessages}
             meId={me?.id ?? ''}
+            active={tab === 'conversacion'}
+            focusMessageId={focusMessageId}
           />
         </div>
         <div className={cn('absolute inset-0 overflow-y-auto', tab !== 'detalle' && 'invisible')}>
@@ -934,19 +972,45 @@ function revokeStaged(items: StagedFile[]): void {
   for (const s of items) URL.revokeObjectURL(s.url);
 }
 
+/** Lo que se le manda al API para avisar a los mencionados en un texto. */
+function mentionPayload(text: string, members: MemberSummary[]) {
+  return {
+    mentions: mentionsInText(text, members),
+    mentionAll: mentionsEveryone(text),
+    superMentions: superMentionsInText(text, members),
+  };
+}
+
 function Conversation({
   warranty,
   messages,
   loading,
   meId,
+  active,
+  focusMessageId,
 }: {
   warranty: WarrantyDetail;
   messages: WarrantyMessage[];
   loading: boolean;
   meId: string;
+  /** false cuando otra pestaña esta al frente (la conversacion sigue montada). */
+  active: boolean;
+  /** Mensaje al que saltar (viene de una mencion). */
+  focusMessageId: string | null;
 }) {
   const qc = useQueryClient();
   const [text, setText] = useState('');
+  // Menciones (@Nombre, 📢@Nombre, @todos): la misma logica de los pedidos.
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const [mention, setMention] = useState<{ start: number; query: string } | null>(null);
+  const { data: members = [] } = useQuery({
+    queryKey: ['members'],
+    queryFn: () => api.get<MemberSummary[]>('/v1/members'),
+    staleTime: 60_000,
+  });
+  // Mensaje resaltado un momento tras saltar a el desde una mencion.
+  const [flashId, setFlashId] = useState<string | null>(null);
+  const focusedRef = useRef<string | null>(null);
   // Adjuntos en STAGING: quedan cargados encima de la barra y salen al darle
   // enviar, con lo escrito como pie del ultimo (igual que en Pedidos).
   const [staged, setStaged] = useState<StagedFile[]>([]);
@@ -988,17 +1052,94 @@ function Conversation({
     if (el) el.scrollTop = el.scrollHeight;
   }, [messages.length, uploads.length, staged.length]);
 
+  // Viniendo de una MENCION: salta a ese mensaje y lo resalta (una vez).
+  useEffect(() => {
+    if (!active || !focusMessageId || focusedRef.current === focusMessageId) return;
+    if (!messages.some((m) => m.id === focusMessageId)) return;
+    focusedRef.current = focusMessageId;
+    requestAnimationFrame(() => {
+      document.getElementById(`wmsg-${focusMessageId}`)?.scrollIntoView({ block: 'center' });
+      setFlashId(focusMessageId);
+    });
+  }, [active, focusMessageId, messages]);
+  useEffect(() => {
+    if (!flashId) return;
+    const t = setTimeout(() => setFlashId(null), 2600);
+    return () => clearTimeout(t);
+  }, [flashId]);
+
+  // Esta conversacion EN PANTALLA: no suena ni avisa por lo que llega aqui
+  // (y una super mencion de esta garantia solo se marca vista).
+  useEffect(() => {
+    if (!active) return;
+    setActiveChat(`warranty:${warranty.id}`);
+    return () => setActiveChat(null);
+  }, [warranty.id, active]);
+
+  // Al verla (y con cada mensaje nuevo estando abierta): leida. Las menciones
+  // de esta garantia dejan de contar como no leidas al instante, sin recargar.
+  useEffect(() => {
+    if (!active) return;
+    api
+      .post(`/v1/warranties/${warranty.id}/read`)
+      .then(() => {
+        qc.setQueryData<MentionItem[]>(['warranty-mentions'], (old) =>
+          old?.map((m) => (m.warrantyId === warranty.id ? { ...m, unread: false } : m)),
+        );
+      })
+      .catch(() => {});
+  }, [warranty.id, messages.length, active, qc]);
+
   const send = useMutation({
-    mutationFn: (body: string) =>
-      api.post<WarrantyMessage>(`/v1/warranties/${warranty.id}/messages`, { body }),
+    mutationFn: (input: {
+      body: string;
+      mentions: string[];
+      mentionAll: boolean;
+      superMentions: string[];
+    }) =>
+      api.post<WarrantyMessage>(`/v1/warranties/${warranty.id}/messages`, {
+        body: input.body,
+        ...(input.mentions.length ? { mentions: input.mentions } : {}),
+        ...(input.mentionAll ? { mentionAll: true } : {}),
+        ...(input.superMentions.length ? { superMentions: input.superMentions } : {}),
+      }),
     onSuccess: (msg) => {
       setText('');
+      setMention(null);
       qc.setQueryData<WarrantyMessage[]>(['warranty-messages', warranty.id], (old) =>
-        old ? [...old, msg] : [msg],
+        !old ? [msg] : old.some((m) => m.id === msg.id) ? old : [...old, msg],
       );
     },
     onError: (err) => toast.error(err instanceof ApiError ? err.message : 'No se pudo enviar'),
   });
+
+  // Recalcula si el cursor esta escribiendo una mencion (para la lista).
+  const syncMention = () => {
+    const el = textareaRef.current;
+    if (!el) return;
+    setMention(activeMention(el.value, el.selectionStart ?? el.value.length));
+  };
+
+  // Pone el texto elegido en lugar del `@...` que se esta escribiendo.
+  const insertMention = (inserted: string) => {
+    if (!mention) return;
+    const before = text.slice(0, mention.start);
+    const after = text.slice(mention.start + 1 + mention.query.length);
+    setText(`${before}${inserted}${after}`);
+    setMention(null);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      const pos = before.length + inserted.length;
+      el.focus();
+      el.setSelectionRange(pos, pos);
+    });
+  };
+  // Con superMention va con el megafono (📢@Nombre): alerta solo a esa persona.
+  const pickMention = (member: MemberSummary, superMention = false) =>
+    insertMention(`${superMention ? SUPER_MENTION_MARK : ''}@${mentionName(member)} `);
+  const pickMentionAll = () => insertMention('@todos ');
+  const mentionMatches = mention ? matchMembers(mention.query, members) : [];
 
   const stageFiles = (list: File[]) => {
     const files = keepUploadable(list);
@@ -1041,22 +1182,25 @@ function Conversation({
   const submit = () => {
     if (staged.length === 0) {
       const body = text.trim();
-      if (body && !send.isPending) send.mutate(body);
+      if (body && !send.isPending) send.mutate({ body, ...mentionPayload(body, members) });
       return;
     }
     const batch = staged;
     const note = text;
+    // Las menciones del comentario viajan con el ultimo archivo (su pie).
+    const noteMentions = mentionPayload(note, members);
     const batchTag = tag;
     setStaged([]);
     setText('');
     setTag(null);
+    setMention(null);
     // Si alguna foto aun se esta achicando, se espera (es un instante) y la
     // cola las sube por detras: aparecen abajo con su progreso.
     void Promise.all(batch.map((s) => s.compact ?? compressing.current.get(s.id) ?? s.file)).then(
       (files) => {
         for (const s of batch) compressing.current.delete(s.id);
         revokeStaged(batch);
-        enqueueWarrantyUploads(qc, warranty, files, batchTag, note);
+        enqueueWarrantyUploads(qc, warranty, files, batchTag, note, noteMentions);
       },
     );
   };
@@ -1096,12 +1240,14 @@ function Conversation({
               warrantyId={warranty.id}
               message={m}
               mine={m.authorId === meId}
+              members={members}
+              flash={flashId === m.id}
               onOpenImage={(msgId) => setLightbox(images.findIndex((x) => x.id === msgId))}
             />
           ))
         )}
         {uploads.map((u) => (
-          <UploadBubble key={u.id} upload={u} />
+          <UploadBubble key={u.id} upload={u} members={members} />
         ))}
       </div>
 
@@ -1152,26 +1298,62 @@ function Conversation({
               stageFiles(files);
             }}
           />
-          <textarea
-            value={text}
-            onChange={(e) => setText(e.target.value)}
-            // Pegar una foto copiada (Ctrl+V) tambien la carga en la barra.
-            onPaste={(e) => {
-              const files = Array.from(e.clipboardData?.files ?? []);
-              if (files.length === 0) return;
-              e.preventDefault();
-              stageFiles(files);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
+          <div className="relative flex min-w-0 flex-1">
+            {mention ? (
+              <MentionDropdown
+                query={mention.query}
+                matches={mentionMatches}
+                onPick={pickMention}
+                onPickAll={pickMentionAll}
+              />
+            ) : null}
+            <textarea
+              ref={textareaRef}
+              value={text}
+              onChange={(e) => {
+                setText(e.target.value);
+                syncMention();
+              }}
+              onKeyUp={syncMention}
+              onClick={syncMention}
+              // Pegar una foto copiada (Ctrl+V) tambien la carga en la barra.
+              onPaste={(e) => {
+                const files = Array.from(e.clipboardData?.files ?? []);
+                if (files.length === 0) return;
                 e.preventDefault();
-                submit();
+                stageFiles(files);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape' && mention) {
+                  // Cierra la lista y NO el panel de la garantia.
+                  e.preventDefault();
+                  setMention(null);
+                  return;
+                }
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  // Con la lista abierta, Enter elige el primero (o @todos).
+                  const first = mentionMatches[0];
+                  if (mention && first) {
+                    pickMention(first);
+                    return;
+                  }
+                  if (mention && 'todos'.startsWith(mention.query.toLowerCase())) {
+                    pickMentionAll();
+                    return;
+                  }
+                  submit();
+                }
+              }}
+              rows={1}
+              placeholder={
+                hasFiles
+                  ? 'Agrega un comentario (opcional)…'
+                  : 'Escribe una nota… (@ para mencionar)'
               }
-            }}
-            rows={1}
-            placeholder={hasFiles ? 'Agrega un comentario (opcional)…' : 'Escribe una nota…'}
-            className="max-h-32 min-h-10 flex-1 resize-none rounded-2xl border border-input bg-background px-3.5 py-2.5 text-sm shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          />
+              className="max-h-32 min-h-10 w-full flex-1 resize-none rounded-2xl border border-input bg-background px-3.5 py-2.5 text-sm shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            />
+          </div>
           <button
             type="button"
             onClick={submit}
@@ -1274,7 +1456,13 @@ function StagedThumb({ item: s, onRemove }: { item: StagedFile; onRemove: () => 
  * Un archivo subiendo (o que fallo) al final de la conversacion: en cola,
  * con su barra, "guardando" al llegar a 100, o el error con "Reintentar".
  */
-function UploadBubble({ upload: u }: { upload: WarrantyUpload }) {
+function UploadBubble({
+  upload: u,
+  members,
+}: {
+  upload: WarrantyUpload;
+  members: MemberSummary[];
+}) {
   const mime = u.file.type;
   const isImage = mime.startsWith('image/');
   const Icon = mime.startsWith('video/') ? Video : isImage ? ImageIcon : FileText;
@@ -1337,7 +1525,7 @@ function UploadBubble({ upload: u }: { upload: WarrantyUpload }) {
         </div>
         {u.caption ? (
           <p className="mt-1.5 line-clamp-3 whitespace-pre-wrap break-words text-[12.5px] leading-snug">
-            {u.caption}
+            <MentionText text={u.caption} mine={false} members={members} />
           </p>
         ) : null}
         {failed ? (
@@ -1396,17 +1584,22 @@ function MessageRow({
   warrantyId,
   message: m,
   mine,
+  members,
+  flash,
   onOpenImage,
 }: {
   warrantyId: string;
   message: WarrantyMessage;
   mine: boolean;
+  members: MemberSummary[];
+  /** Recien saltado desde una mencion: destello breve para ubicarlo. */
+  flash: boolean;
   onOpenImage: (messageId: string) => void;
 }) {
   if (m.kind === 'system') {
     const [first, ...rest] = (m.body ?? '').split('\n');
     return (
-      <div className="flex justify-center">
+      <div id={`wmsg-${m.id}`} className="flex justify-center">
         <div className="max-w-[88%] rounded-xl border border-border bg-muted/40 px-3 py-2 text-center">
           <p className="text-[12px] font-medium text-foreground/85">{first}</p>
           {rest.length > 0 ? (
@@ -1423,14 +1616,27 @@ function MessageRow({
   }
 
   return (
-    <div className={cn('flex flex-col', mine ? 'items-end' : 'items-start')}>
+    <div
+      id={`wmsg-${m.id}`}
+      className={cn(
+        'flex flex-col rounded-xl transition-colors duration-700',
+        mine ? 'items-end' : 'items-start',
+        flash && 'bg-accent/15',
+      )}
+    >
       {!mine ? (
         <span className="mb-0.5 px-1 text-[11px] font-medium text-muted-foreground">
           {m.authorName}
         </span>
       ) : null}
       {m.kind === 'file' ? (
-        <FileBubble warrantyId={warrantyId} message={m} mine={mine} onOpenImage={onOpenImage} />
+        <FileBubble
+          warrantyId={warrantyId}
+          message={m}
+          mine={mine}
+          members={members}
+          onOpenImage={onOpenImage}
+        />
       ) : (
         <div
           className={cn(
@@ -1440,7 +1646,7 @@ function MessageRow({
               : 'rounded-bl-sm bg-muted text-foreground',
           )}
         >
-          {m.body}
+          <MentionText text={m.body ?? ''} mine={mine} members={members} />
         </div>
       )}
       <span className="mt-0.5 px-1 text-[10.5px] text-muted-foreground/80">
@@ -1450,37 +1656,41 @@ function MessageRow({
   );
 }
 
+/**
+ * Un archivo de la conversacion. CLIC DERECHO sobre el (o tocar su pastilla)
+ * cambia la etiqueta; el cambio queda en la actividad.
+ */
 function FileBubble({
   warrantyId,
   message: m,
   mine,
+  members,
   onOpenImage,
 }: {
   warrantyId: string;
   message: WarrantyMessage;
   mine: boolean;
+  members: MemberSummary[];
   onOpenImage: (messageId: string) => void;
 }) {
+  const tags = useFileTagMenu(warrantyId, m);
   const mime = m.attachmentMime ?? '';
   const tone = mine
     ? 'rounded-br-sm bg-accent text-accent-foreground'
     : 'rounded-bl-sm bg-muted text-foreground';
   const caption = m.body ? (
-    <p className="whitespace-pre-wrap break-words px-3 py-2 text-[13px] leading-snug">{m.body}</p>
+    <p className="whitespace-pre-wrap break-words px-3 py-2 text-[13px] leading-snug">
+      <MentionText text={m.body} mine={mine} members={members} />
+    </p>
   ) : null;
-  // La etiqueta es un BOTON: tocarla deja cambiarla (y queda en la actividad).
-  const tagMenu = (
-    <FileTagMenu
-      warrantyId={warrantyId}
-      message={m}
-      variant="media"
-      className="absolute left-2 top-2"
-    />
-  );
+  const ring = tags.open && 'ring-2 ring-accent/60';
 
   if (m.attachmentUrl && mime.startsWith('image/')) {
     return (
-      <div className={cn('relative w-[230px] max-w-full overflow-hidden rounded-[14px]', tone)}>
+      <div
+        onContextMenu={tags.onContextMenu}
+        className={cn('relative w-[230px] max-w-full overflow-hidden rounded-[14px]', tone, ring)}
+      >
         <button
           type="button"
           onClick={() => onOpenImage(m.id)}
@@ -1495,22 +1705,27 @@ function FileBubble({
             className="h-auto max-h-64 w-full object-cover"
           />
         </button>
-        {tagMenu}
+        <FileTagChip handle={tags} variant="media" className="absolute left-2 top-2" />
         {caption}
+        {tags.menu}
       </div>
     );
   }
   if (m.attachmentUrl && mime.startsWith('video/')) {
     return (
-      <div className={cn('relative w-[230px] max-w-full overflow-hidden rounded-[14px]', tone)}>
+      <div
+        onContextMenu={tags.onContextMenu}
+        className={cn('relative w-[230px] max-w-full overflow-hidden rounded-[14px]', tone, ring)}
+      >
         <video
           src={m.attachmentUrl}
           controls
           preload="metadata"
           className="max-h-64 w-full bg-black"
         />
-        {tagMenu}
+        <FileTagChip handle={tags} variant="media" className="absolute left-2 top-2" />
         {caption}
+        {tags.menu}
       </div>
     );
   }
@@ -1518,7 +1733,10 @@ function FileBubble({
   const ext = (/\.([a-z0-9]{1,6})$/i.exec(name)?.[1] ?? 'file').toUpperCase();
   const href = m.attachmentUrl ?? undefined;
   return (
-    <div className={cn('w-[230px] max-w-full overflow-hidden rounded-[14px]', tone)}>
+    <div
+      onContextMenu={tags.onContextMenu}
+      className={cn('w-[230px] max-w-full overflow-hidden rounded-[14px]', tone, ring)}
+    >
       <div className="flex items-center gap-3 px-3 py-2.5">
         <a
           href={href}
@@ -1543,12 +1761,7 @@ function FileBubble({
           >
             {name}
           </a>
-          <FileTagMenu
-            warrantyId={warrantyId}
-            message={m}
-            variant="file"
-            className="-ml-1 mt-0.5"
-          />
+          <FileTagChip handle={tags} variant="file" className="-ml-1 mt-0.5" />
         </div>
         <a
           href={href}
@@ -1562,6 +1775,7 @@ function FileBubble({
         </a>
       </div>
       {caption}
+      {tags.menu}
     </div>
   );
 }
@@ -1662,37 +1876,14 @@ function DetailTab({
                   <span className="text-muted-foreground">· {group.length}</span>
                 </p>
                 <div className="grid grid-cols-4 gap-1.5 sm:grid-cols-5">
-                  {group.map((f) =>
-                    f.attachmentMime?.startsWith('image/') && f.attachmentUrl ? (
-                      <button
-                        key={f.id}
-                        type="button"
-                        onClick={() => setLightbox(images.findIndex((x) => x.id === f.id))}
-                        className="aspect-square cursor-zoom-in overflow-hidden rounded-lg border border-border bg-muted"
-                      >
-                        {/* eslint-disable-next-line @next/next/no-img-element */}
-                        <img
-                          src={f.attachmentUrl}
-                          alt={f.attachmentName ?? ''}
-                          className="h-full w-full object-cover"
-                        />
-                      </button>
-                    ) : (
-                      <a
-                        key={f.id}
-                        href={f.attachmentUrl ?? undefined}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="flex aspect-square flex-col items-center justify-center gap-1 rounded-lg border border-border bg-muted px-1.5 text-center text-muted-foreground hover:text-foreground"
-                        title={f.attachmentName ?? undefined}
-                      >
-                        <FileText className="h-4 w-4" />
-                        <span className="line-clamp-2 break-all text-[9.5px]">
-                          {f.attachmentName}
-                        </span>
-                      </a>
-                    ),
-                  )}
+                  {group.map((f) => (
+                    <DetailFileThumb
+                      key={f.id}
+                      warrantyId={w.id}
+                      file={f}
+                      onOpenImage={() => setLightbox(images.findIndex((x) => x.id === f.id))}
+                    />
+                  ))}
                 </div>
               </div>
             );
@@ -1716,6 +1907,63 @@ function DetailTab({
         />
       ) : null}
     </div>
+  );
+}
+
+/**
+ * Un archivo en la galeria del Detalle. CLIC DERECHO cambia su etiqueta (y
+ * pasa al grupo nuevo al instante).
+ */
+function DetailFileThumb({
+  warrantyId,
+  file: f,
+  onOpenImage,
+}: {
+  warrantyId: string;
+  file: WarrantyMessage;
+  onOpenImage: () => void;
+}) {
+  const tags = useFileTagMenu(warrantyId, f);
+  const ring = tags.open && 'ring-2 ring-accent/60';
+  const hint = `${f.attachmentName ?? 'Archivo'} · clic derecho para cambiar la etiqueta`;
+  return (
+    <>
+      {f.attachmentMime?.startsWith('image/') && f.attachmentUrl ? (
+        <button
+          type="button"
+          onClick={onOpenImage}
+          onContextMenu={tags.onContextMenu}
+          title={hint}
+          className={cn(
+            'aspect-square cursor-zoom-in overflow-hidden rounded-lg border border-border bg-muted',
+            ring,
+          )}
+        >
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src={f.attachmentUrl}
+            alt={f.attachmentName ?? ''}
+            className="h-full w-full object-cover"
+          />
+        </button>
+      ) : (
+        <a
+          href={f.attachmentUrl ?? undefined}
+          target="_blank"
+          rel="noreferrer"
+          onContextMenu={tags.onContextMenu}
+          title={hint}
+          className={cn(
+            'flex aspect-square flex-col items-center justify-center gap-1 rounded-lg border border-border bg-muted px-1.5 text-center text-muted-foreground hover:text-foreground',
+            ring,
+          )}
+        >
+          <FileText className="h-4 w-4" />
+          <span className="line-clamp-2 break-all text-[9.5px]">{f.attachmentName}</span>
+        </a>
+      )}
+      {tags.menu}
+    </>
   );
 }
 

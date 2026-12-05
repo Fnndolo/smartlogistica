@@ -11,15 +11,35 @@ import { playSuperMentionSound } from '@/lib/notification-sound';
 import { useCurrentUser } from '@/components/providers/current-user-provider';
 
 import { getActiveChat } from './orders/active-chat';
-import { orderTarget } from './use-mentions';
-import { useOrdersStream } from './orders/use-orders-stream';
+import { orderTarget, warrantyTarget } from './use-mentions';
+import { useOrdersStream, type RealtimeEvent } from './orders/use-orders-stream';
+
+/** Ids de una lista que viene en un evento en vivo (o null si no vino). */
+function idList(value: unknown): string[] | null {
+  return Array.isArray(value) ? value.map(String) : null;
+}
 
 /**
- * SUPER MENCION (@todos): alerta MODAL para todo el equipo con acceso al
- * pedido, sin importar en que pestaña esten. Suena una fanfarria propia.
- * Quien no estaba en la plataforma la ve en el instante en que vuelve
- * (alertas persistentes en el server hasta cerrarlas). Montado UNA vez en el
- * layout del dashboard.
+ * ¿Este evento me trae una SUPER MENCION? Con `superMentionIds` el server dice
+ * a quien (@todos y 📢@Nombre); los eventos viejos solo traian `superMention`
+ * (= @todos) y se miraba si yo estaba entre los mencionados.
+ */
+function superFor(event: RealtimeEvent, myId: string): 'all' | 'personal' | null {
+  if (event.superMention !== true) return null;
+  const recipients = idList(event.superMentionIds);
+  const mentions = idList(event.mentions) ?? [];
+  if (recipients ? !recipients.includes(myId) : !mentions.includes(myId)) return null;
+  return (idList(event.personalSuperIds) ?? []).includes(myId) ? 'personal' : 'all';
+}
+
+/**
+ * SUPER MENCION: alerta MODAL con fanfarria, sin importar en que pestaña este.
+ *  - @todos: a todo el equipo con acceso al pedido (o todo el equipo, en
+ *    garantias).
+ *  - 📢@Nombre: la misma alerta, solo a la persona nombrada.
+ * Sirve para las conversaciones de pedidos y de garantias. Quien no estaba en
+ * la plataforma la ve en el instante en que vuelve (alertas persistentes en el
+ * server hasta cerrarlas). Montado UNA vez en el layout del dashboard.
  */
 export function SuperMentionAlerts() {
   const router = useRouter();
@@ -32,33 +52,43 @@ export function SuperMentionAlerts() {
     setQueue((q) => (q.some((x) => x.messageId === a.messageId) ? q : [...q, a]));
   }, []);
 
-  // EN VIVO: el evento chat.message con superMention dispara la alerta ya.
+  // EN VIVO: el mensaje con super mencion para mi dispara la alerta ya.
   useOrdersStream(
     useCallback(
       (event) => {
         const my = meRef.current;
-        if (!event || event.kind !== 'chat.message' || event.superMention !== true || !my) return;
+        if (!event || !my) return;
+        if (event.kind !== 'chat.message' && event.kind !== 'warranty.message') return;
         if (String(event.authorId ?? '') === my.id) return;
-        const mentions = Array.isArray(event.mentions) ? (event.mentions as string[]) : [];
-        if (!mentions.includes(my.id)) return;
+        const scope = superFor(event, my.id);
+        if (!scope) return;
         playSuperMentionSound();
         const messageId = String(event.messageId ?? '');
-        // Si estoy MIRANDO ese chat, no tiene sentido el modal: solo suena y
-        // se cierra la alerta persistente.
-        if (getActiveChat() === String(event.orderId ?? '')) {
-          void api.post('/v1/orders/super-mentions/ack', { messageIds: [messageId] }).catch(() => {});
+        const fromWarranty = event.kind === 'warranty.message';
+        const chatKey = fromWarranty
+          ? `warranty:${String(event.warrantyId ?? '')}`
+          : String(event.orderId ?? '');
+        // Si estoy MIRANDO esa conversacion, no tiene sentido el modal: solo
+        // suena y se cierra la alerta persistente.
+        if (getActiveChat() === chatKey) {
+          void api
+            .post('/v1/orders/super-mentions/ack', { messageIds: [messageId] })
+            .catch(() => {});
           return;
         }
         pushAlert({
           id: messageId,
-          orderId: String(event.orderId ?? ''),
+          orderId: fromWarranty ? '' : String(event.orderId ?? ''),
           messageId,
-          externalId: String(event.externalId ?? ''),
+          externalId: fromWarranty ? String(event.radicado ?? '') : String(event.externalId ?? ''),
           customerName: String(event.customerName ?? ''),
-          warehouseId: (event.warehouseId as string | null) ?? null,
-          stage: event.warehouseId ? 'pending' : 'general',
+          warehouseId: fromWarranty ? null : ((event.warehouseId as string | null) ?? null),
+          stage: !fromWarranty && event.warehouseId ? 'pending' : 'general',
           authorName: String(event.authorName ?? ''),
           preview: String(event.body ?? ''),
+          scope,
+          source: fromWarranty ? 'warranty' : 'order',
+          warrantyId: fromWarranty ? String(event.warrantyId ?? '') : null,
           createdAt: new Date().toISOString(),
         });
       },
@@ -93,6 +123,9 @@ export function SuperMentionAlerts() {
   const current = queue[0];
   if (!current || typeof document === 'undefined') return null;
 
+  const isWarranty = current.source === 'warranty' && Boolean(current.warrantyId);
+  const personal = current.scope === 'personal';
+
   const ack = () => {
     void api
       .post('/v1/orders/super-mentions/ack', { messageIds: [current.messageId] })
@@ -100,7 +133,9 @@ export function SuperMentionAlerts() {
     setQueue((q) => q.slice(1));
   };
   const goTo = () => {
-    const url = `${orderTarget(current)}&msg=${encodeURIComponent(current.messageId)}`;
+    const url = isWarranty
+      ? warrantyTarget(current.warrantyId!, current.messageId)
+      : `${orderTarget(current)}&msg=${encodeURIComponent(current.messageId)}`;
     ack();
     router.push(url);
   };
@@ -117,10 +152,12 @@ export function SuperMentionAlerts() {
           </span>
           <div className="min-w-0">
             <p className="text-[11px] font-bold uppercase tracking-[0.08em] text-amber-700 dark:text-amber-400">
-              Súper mención
+              {personal ? 'Súper mención para ti' : 'Súper mención'}
             </p>
             <p className="truncate text-sm font-semibold">
-              {current.authorName} mencionó a todo el equipo
+              {personal
+                ? `${current.authorName} te necesita`
+                : `${current.authorName} mencionó a todo el equipo`}
             </p>
           </div>
           {queue.length > 1 ? (
@@ -132,7 +169,8 @@ export function SuperMentionAlerts() {
 
         <div className="space-y-2.5 px-4 py-3.5">
           <p className="font-mono text-[11px] text-muted-foreground">
-            #{current.externalId} · {current.customerName}
+            {isWarranty ? `Garantía ${current.externalId}` : `#${current.externalId}`} ·{' '}
+            {current.customerName}
           </p>
           {current.preview ? (
             <p className="line-clamp-3 rounded-lg bg-muted px-3 py-2 text-[13.5px] leading-snug">
@@ -153,7 +191,7 @@ export function SuperMentionAlerts() {
               onClick={goTo}
               className="flex h-9 items-center gap-1.5 rounded-lg bg-accent px-4 text-[13px] font-semibold text-accent-foreground transition-[filter] hover:brightness-110"
             >
-              Ir al pedido
+              {isWarranty ? 'Ir a la garantía' : 'Ir al pedido'}
             </button>
           </div>
         </div>

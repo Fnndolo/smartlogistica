@@ -22,7 +22,10 @@ export interface OrderRealtimeEvent {
     | 'guide-module.changed'
     // Garantias: solo su pagina lo escucha (la tabla de pedidos tiene lista
     // blanca de eventos y lo ignora).
-    | 'warranty.changed';
+    | 'warranty.changed'
+    // Mensaje nuevo en la conversacion de una garantia: menciones, super
+    // menciones y avisos (lo escuchan la campana y las alertas).
+    | 'warranty.message';
   externalId?: string;
   at: number;
   // Campos extra de los eventos de chat (chat.message / chat.reaction): el

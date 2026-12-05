@@ -74,11 +74,13 @@ CREATE TABLE "AlegraConnection" (
 -- CreateTable
 CREATE TABLE "SuperMentionAlert" (
     "id" TEXT NOT NULL,
-    "orderId" TEXT NOT NULL,
+    "orderId" TEXT,
+    "warrantyId" TEXT,
     "messageId" TEXT NOT NULL,
     "userId" TEXT NOT NULL,
     "authorName" TEXT NOT NULL,
     "preview" TEXT NOT NULL,
+    "scope" TEXT NOT NULL DEFAULT 'all',
     "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "seenAt" TIMESTAMP(3),
 
@@ -544,9 +546,20 @@ CREATE TABLE "WarrantyMessage" (
     "attachmentName" TEXT,
     "authorId" TEXT NOT NULL,
     "authorName" TEXT NOT NULL,
+    "mentions" TEXT[] DEFAULT ARRAY[]::TEXT[],
     "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     CONSTRAINT "WarrantyMessage_pkey" PRIMARY KEY ("id")
+);
+
+-- CreateTable
+CREATE TABLE "WarrantyRead" (
+    "id" TEXT NOT NULL,
+    "warrantyId" TEXT NOT NULL,
+    "userId" TEXT NOT NULL,
+    "lastReadAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    CONSTRAINT "WarrantyRead_pkey" PRIMARY KEY ("id")
 );
 
 -- CreateTable
@@ -744,6 +757,12 @@ CREATE INDEX "Warranty_customerDocument_idx" ON "Warranty"("customerDocument");
 CREATE INDEX "WarrantyMessage_warrantyId_createdAt_idx" ON "WarrantyMessage"("warrantyId", "createdAt");
 
 -- CreateIndex
+CREATE INDEX "WarrantyRead_userId_idx" ON "WarrantyRead"("userId");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "WarrantyRead_warrantyId_userId_key" ON "WarrantyRead"("warrantyId", "userId");
+
+-- CreateIndex
 CREATE UNIQUE INDEX "WarrantyResolutionOption_label_key" ON "WarrantyResolutionOption"("label");
 
 -- CreateIndex
@@ -763,6 +782,9 @@ ALTER TABLE "AlegraConnection" ADD CONSTRAINT "AlegraConnection_warehouseId_fkey
 
 -- AddForeignKey
 ALTER TABLE "SuperMentionAlert" ADD CONSTRAINT "SuperMentionAlert_orderId_fkey" FOREIGN KEY ("orderId") REFERENCES "Order"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+
+-- AddForeignKey
+ALTER TABLE "SuperMentionAlert" ADD CONSTRAINT "SuperMentionAlert_warrantyId_fkey" FOREIGN KEY ("warrantyId") REFERENCES "Warranty"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
 -- AddForeignKey
 ALTER TABLE "OrderReaction" ADD CONSTRAINT "OrderReaction_orderId_fkey" FOREIGN KEY ("orderId") REFERENCES "Order"("id") ON DELETE CASCADE ON UPDATE CASCADE;
@@ -799,6 +821,9 @@ ALTER TABLE "OrderEvent" ADD CONSTRAINT "OrderEvent_orderId_fkey" FOREIGN KEY ("
 
 -- AddForeignKey
 ALTER TABLE "WarrantyMessage" ADD CONSTRAINT "WarrantyMessage_warrantyId_fkey" FOREIGN KEY ("warrantyId") REFERENCES "Warranty"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+
+-- AddForeignKey
+ALTER TABLE "WarrantyRead" ADD CONSTRAINT "WarrantyRead_warrantyId_fkey" FOREIGN KEY ("warrantyId") REFERENCES "Warranty"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
 -- AddForeignKey
 ALTER TABLE "WarrantyEvent" ADD CONSTRAINT "WarrantyEvent_warrantyId_fkey" FOREIGN KEY ("warrantyId") REFERENCES "Warranty"("id") ON DELETE CASCADE ON UPDATE CASCADE;

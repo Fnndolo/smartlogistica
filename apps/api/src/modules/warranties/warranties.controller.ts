@@ -26,6 +26,7 @@ import {
   type CreateWarrantyResolutionInput,
   type CreateWarrantyStageInput,
   type ListWarrantiesQuery,
+  type MentionItem,
   type UpdateWarrantyFileTagInput,
   type WarrantyAlegraCatalog,
   type WarrantyCustomer,
@@ -43,6 +44,7 @@ import {
 import type { z } from 'zod';
 
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
+import { parseIdList } from '../../common/parse-id-list';
 import { ZodValidationPipe } from '../../common/pipes/zod-validation.pipe';
 import type { AuthContext } from '../../common/types/authenticated-request';
 import { WarrantiesService } from './warranties.service';
@@ -79,6 +81,12 @@ export class WarrantiesController {
   @Get('suggestions')
   async suggestions(): Promise<WarrantySuggestions> {
     return this.warranties.suggestions();
+  }
+
+  /** Donde me mencionaron en conversaciones de garantias (pagina Menciones). */
+  @Get('mentions')
+  async mentions(@CurrentUser() user: AuthContext): Promise<MentionItem[]> {
+    return this.warranties.mentionsFeed(user);
   }
 
   /** Opciones de los filtros de la lista (responsables, tiendas, proveedores...). */
@@ -215,7 +223,14 @@ export class WarrantiesController {
     @Body(new ZodValidationPipe(createWarrantyMessageSchema)) body: CreateWarrantyMessageInput,
     @CurrentUser() user: AuthContext,
   ): Promise<WarrantyMessage> {
-    return this.warranties.postMessage(id, body.body, user);
+    return this.warranties.postMessage(id, body, user);
+  }
+
+  /** Abri la conversacion: mis menciones de esta garantia quedan leidas. */
+  @Post(':id/read')
+  @HttpCode(200)
+  async markRead(@Param('id') id: string, @CurrentUser() user: AuthContext): Promise<{ ok: true }> {
+    return this.warranties.markRead(id, user);
   }
 
   /** Cambiar la etiqueta de un archivo ya enviado (queda en la actividad). */
@@ -238,6 +253,9 @@ export class WarrantiesController {
     @UploadedFile() file: UploadedFileLike | undefined,
     @Body('tag') tag: string | undefined,
     @Body('caption') caption: string | undefined,
+    @Body('mentions') mentions: string | undefined,
+    @Body('mentionAll') mentionAll: string | undefined,
+    @Body('superMentions') superMentions: string | undefined,
     @CurrentUser() user: AuthContext,
   ): Promise<WarrantyMessage> {
     if (!file) throw new BadRequestException('No se recibió ningún archivo');
@@ -247,6 +265,12 @@ export class WarrantiesController {
       typeof tag === 'string' ? tag : undefined,
       typeof caption === 'string' ? caption : undefined,
       user,
+      {
+        // Multipart solo trae texto: las menciones viajan como JSON.
+        mentions: parseIdList(mentions),
+        mentionAll: mentionAll === 'true',
+        superMentions: parseIdList(superMentions),
+      },
     );
   }
 }
