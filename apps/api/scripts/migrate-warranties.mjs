@@ -2,8 +2,10 @@
  * Migracion aditiva: GARANTIAS (reemplazan la hoja de calculo "GARANTIAS").
  * Tablas "Warranty", "WarrantyMessage" (conversacion + archivos),
  * "WarrantyEvent" (linea de tiempo), "WarrantyResolutionOption" (motivos de
- * cierre agregados por el equipo) y "WarrantyStageOption" (estados del medio
- * agregados por el equipo). Idempotente: se puede correr varias veces.
+ * cierre agregados por el equipo), "WarrantyStageOption" (estados del medio
+ * agregados por el equipo) y "WarrantyRead" (menciones sin leer); ademas
+ * SuperMentionAlert acepta alertas de garantias. Idempotente: se puede correr
+ * varias veces.
  *
  * Correr desde apps/api:  node --env-file=.env.local scripts/migrate-warranties.mjs
  * En un servicio de Railway (sin .env.local): node scripts/migrate-warranties.mjs
@@ -149,6 +151,37 @@ CREATE TABLE IF NOT EXISTS "WarrantyStageOption" (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS "WarrantyStageOption_label_key" ON "WarrantyStageOption"("label");
 
+-- Menciones (@) en la conversacion y "hasta donde leyo" cada quien (como en
+-- los pedidos: OrderMessage.mentions + OrderRead).
+ALTER TABLE "WarrantyMessage" ADD COLUMN IF NOT EXISTS "mentions" TEXT[] DEFAULT ARRAY[]::TEXT[];
+CREATE TABLE IF NOT EXISTS "WarrantyRead" (
+  "id" TEXT NOT NULL,
+  "warrantyId" TEXT NOT NULL,
+  "userId" TEXT NOT NULL,
+  "lastReadAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT "WarrantyRead_pkey" PRIMARY KEY ("id")
+);
+CREATE UNIQUE INDEX IF NOT EXISTS "WarrantyRead_warrantyId_userId_key" ON "WarrantyRead"("warrantyId", "userId");
+CREATE INDEX IF NOT EXISTS "WarrantyRead_userId_idx" ON "WarrantyRead"("userId");
+
+-- Super menciones tambien desde garantias (lo mismo que hace
+-- migrate-super-mentions-v2.mjs: da igual cual corra primero).
+ALTER TABLE "SuperMentionAlert" ALTER COLUMN "orderId" DROP NOT NULL;
+ALTER TABLE "SuperMentionAlert" ADD COLUMN IF NOT EXISTS "warrantyId" TEXT;
+ALTER TABLE "SuperMentionAlert" ADD COLUMN IF NOT EXISTS "scope" TEXT NOT NULL DEFAULT 'all';
+
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'WarrantyRead_warrantyId_fkey') THEN
+    ALTER TABLE "WarrantyRead" ADD CONSTRAINT "WarrantyRead_warrantyId_fkey"
+      FOREIGN KEY ("warrantyId") REFERENCES "Warranty"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'SuperMentionAlert_warrantyId_fkey') THEN
+    ALTER TABLE "SuperMentionAlert" ADD CONSTRAINT "SuperMentionAlert_warrantyId_fkey"
+      FOREIGN KEY ("warrantyId") REFERENCES "Warranty"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+  END IF;
+END $$;
+
 -- "Lista para entregar" se retiro (repetia lo de cerrar): las que quedaron ahi
 -- ya tenian su motivo, asi que pasan a cerradas.
 UPDATE "Warranty"
@@ -164,6 +197,7 @@ const TABLES = [
   'WarrantyEvent',
   'WarrantyResolutionOption',
   'WarrantyStageOption',
+  'WarrantyRead',
 ];
 
 async function main() {

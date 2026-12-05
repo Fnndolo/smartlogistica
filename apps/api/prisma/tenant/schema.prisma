@@ -17,13 +17,13 @@ datasource db {
 
 // Sede / bodega / almacen. Nombre personalizable por el tenant.
 model Warehouse {
-  id        String   @id @default(cuid())
-  name      String
-  slug      String   @unique
-  archived  Boolean  @default(false)
+  id                  String   @id @default(cuid())
+  name                String
+  slug                String   @unique
+  archived            Boolean  @default(false)
   // Prefijo de facturacion para VTEX (ej. Pasto = "PA"). Se antepone al numero de
   // factura de Alegra al facturar en VTEX -> invoiceNumber = "PA" + nroAlegra.
-  invoicePrefix String?
+  invoicePrefix       String?
   // Plantilla del Certificado de Garantia: overlay (cajas de tapar + textos) que
   // se aplica sobre la factura de Alegra con pdf-lib. JSON editable visualmente.
   // null/vacio = se envia la factura cruda (sin transformar).
@@ -31,31 +31,31 @@ model Warehouse {
   // Que documento recibe el comprador al facturar: 'template' (la plantilla de
   // arriba), 'off' (no se adjunta nada) o 'external' (lo emite la API externa
   // configurada en externalCertificate). Default 'template' = lo de siempre.
-  certificateMode String @default("template")
+  certificateMode     String   @default("template")
   // Paquetes predefinidos para guias de Coordinadora: [{name, weight, height,
   // width, length}]. Como los "empaques" del portal de Coordinadora (su API no
   // los expone), pero configurados por sede aqui.
-  packagePresets Json?
+  packagePresets      Json?
   // CLIENTE FIJO de Alegra: si esta puesto, TODAS las facturas de esta sede se
   // emiten en Alegra a este contacto ({id, name, identification}), en vez de al
   // comprador. Ojo: el documento que se le manda al comprador por el chat sigue
   // llevando SU nombre — eso lo resuelve la plantilla del certificado.
-  alegraFixedClient Json?
+  alegraFixedClient   Json?
   // BODEGA de Alegra desde la que factura la sede ({id, name}). Varias sedes
   // comparten empresa de Alegra con bodegas distintas (PEDIDOS PEREIRA factura
   // en la empresa de Pasto desde "Bodega Pereira"); sin bodega, Alegra usa la
   // predeterminada y rechaza lo que solo esta en la otra, o descuenta el
   // inventario de otra sede. null = la predeterminada de la empresa.
-  alegraBodega Json?
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  alegraBodega        Json?
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
 
-  orders       Order[]
-  members      WarehouseMember[]
-  alegra       AlegraConnection?
-  coordinadora CoordinadoraConnection?
+  orders              Order[]
+  members             WarehouseMember[]
+  alegra              AlegraConnection?
+  coordinadora        CoordinadoraConnection?
   externalCertificate ExternalCertificateConnection?
-  sellerPrefs  AlegraSellerPref[]
+  sellerPrefs         AlegraSellerPref[]
 
   @@index([archived])
 }
@@ -78,12 +78,12 @@ model CoordinadoraConnection {
   rotuloId          Int    @default(55)
 
   // Origen / remitente de esta sede (se pre-llena al generar la guia; editable).
-  senderName     String
-  senderNit      String?
-  senderPhone    String
-  senderAddress  String
-  senderCityCode String // codigo DANE de 8 digitos
-  senderCityName String?
+  senderName       String
+  senderNit        String?
+  senderPhone      String
+  senderAddress    String
+  senderCityCode   String // codigo DANE de 8 digitos
+  senderCityName   String?
   // CP del ORIGEN de la sede (Skydropx cotiza por codigo postal).
   senderPostalCode String?
 
@@ -132,20 +132,25 @@ model AlegraConnection {
   warehouse Warehouse @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
 }
 
-/// Alerta de SUPER MENCION (@todos): UNA fila por destinatario. Se muestra
-/// como modal al que esta en la plataforma y, si no estaba, apenas vuelve
-/// (seenAt = null hasta que la cierre o vaya al pedido).
+/// Alerta de SUPER MENCION: UNA fila por destinatario. Se muestra como modal
+/// al que esta en la plataforma y, si no estaba, apenas vuelve (seenAt = null
+/// hasta que la cierre o vaya al chat). `scope`: 'all' (@todos) o 'personal'
+/// (📢@Nombre). Viene de la conversacion de un pedido (orderId) o de una
+/// garantia (warrantyId).
 model SuperMentionAlert {
   id         String    @id @default(cuid())
-  orderId    String
+  orderId    String?
+  warrantyId String?
   messageId  String
   userId     String
   authorName String
   preview    String
+  scope      String    @default("all")
   createdAt  DateTime  @default(now())
   seenAt     DateTime?
 
-  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  order    Order?    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  warranty Warranty? @relation(fields: [warrantyId], references: [id], onDelete: Cascade)
 
   @@index([userId, seenAt])
 }
@@ -261,27 +266,27 @@ model WaMessage {
 /// unico que cambia es la URL base, la cabecera de auth y como se verifica el
 /// webhook. Por eso el cliente HTTP se reusa entero.
 model WaLine {
-  id     String @id @default(cuid())
+  id          String  @id @default(cuid())
   /// Nombre visible ("Ventas", "Soporte"). Es lo que distingue una linea de
   /// otra en la interfaz.
-  label  String
+  label       String
   /// 'dialog360' (BSP) | 'meta' (Cloud API nativa).
-  provider String @default("dialog360")
+  provider    String  @default("dialog360")
   /// Numero en E.164 tal como lo reporta el proveedor (+573001234567).
-  phone  String?
+  phone       String?
   /// Prefijo de pais para normalizar telefonos de esta linea (Colombia = 57).
-  countryCode String @default("57")
+  countryCode String  @default("57")
 
   // --- Credenciales (cifradas con la DEK del tenant) ---
   /// 360dialog: la D360-API-KEY. Meta: el token permanente de la App.
-  encryptedApiKey Bytes
+  encryptedApiKey    Bytes
   /// Solo Meta: secreto de la App, para validar la firma del webhook.
   encryptedAppSecret Bytes?
   /// Solo Meta: id del numero y de la WABA (van en la URL de la Cloud API).
-  phoneNumberId String?
-  wabaId        String?
+  phoneNumberId      String?
+  wabaId             String?
   /// Solo Meta: token del challenge GET del webhook. No es secreto.
-  verifyToken   String?
+  verifyToken        String?
 
   mode       String   @default("production") // sandbox | production
   webhookUrl String?
@@ -305,18 +310,18 @@ model WaLine {
 /// Si NO existe ninguna fila de un kind, ese flujo se comporta exactamente como
 /// antes (defaults de codigo). En cuanto existe una, manda la tabla.
 model WaFlow {
-  id      String  @id @default(cuid())
+  id        String   @id @default(cuid())
   /// confirmation | guide | upsell | autoreply
-  kind    String
-  lineId  String
-  enabled Boolean @default(true)
+  kind      String
+  lineId    String
+  enabled   Boolean  @default(true)
   /// Fuentes a las que aplica: ["*"] = todas, o ["vtex:tienda-a", "manual:krediya"].
-  scope   Json    @default("[\"*\"]")
+  scope     Json     @default("[\"*\"]")
   /// Ajustes propios del kind (textos, tiempos, orden de plantillas).
-  config  Json    @default("{}")
+  config    Json     @default("{}")
   /// Desempate cuando dos reglas encajan (mayor gana). El alcance exacto
   /// siempre gana sobre "*", pase lo que pase con la prioridad.
-  priority Int     @default(0)
+  priority  Int      @default(0)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -467,44 +472,44 @@ model MarketplaceConnection {
 }
 
 model Order {
-  id                   String   @id @default(cuid())
-  externalId           String
-  provider             String
-  accountName          String
-  customerName         String
-  customerEmail        String?
-  customerDocument     String?
-  customerPhone        String?
-  status               String
-  totalValue           Decimal  @db.Decimal(14, 2)
-  currency             String   @default("COP")
+  id                 String    @id @default(cuid())
+  externalId         String
+  provider           String
+  accountName        String
+  customerName       String
+  customerEmail      String?
+  customerDocument   String?
+  customerPhone      String?
+  status             String
+  totalValue         Decimal   @db.Decimal(14, 2)
+  currency           String    @default("COP")
   // Denormalizado: suma de quantity de los items. Permite ordenar por
   // "cantidad" en el server (con paginacion) sin un join+sum por pagina.
-  totalUnits           Int      @default(0)
+  totalUnits         Int       @default(0)
   // Producto "cabeza" del pedido: el PRIMERO alfabeticamente de sus items.
   // Denormalizado igual que guideNumber/shippingState, y por la misma razon:
   // los items viven en otra tabla y Prisma no sabe ordenar el padre por un
   // campo de una relacion 1:N. Con esto "ordenar por producto" agrupa los
   // pedidos del mismo articulo y sigue paginando bien.
-  primaryProduct       String?
+  primaryProduct     String?
   // Asignacion a sede. null = "pedidos generales" (espejo automatico de VTEX).
   // Cuando se asigna a una sede, el pedido queda "reclamado": pasa a tener ciclo
   // propio y el reconcile NO lo borra aunque cambie de estado en VTEX.
-  warehouseId          String?
-  assignedAt           DateTime?
+  warehouseId        String?
+  assignedAt         DateTime?
   // Envio: denormalizado para poder listar/filtrar sin llamar a Coordinadora por fila.
   // guideNumber se copia del evento 'guide_generated'; el resto lo refresca el rastreo.
-  guideNumber          String?
-  shippingState        String? // sin_movimientos | en_transito | novedad | entregado
-  shippingStatus       String? // descripcion cruda de la transportadora
-  shippingUpdatedAt    DateTime?
+  guideNumber        String?
+  shippingState      String? // sin_movimientos | en_transito | novedad | entregado
+  shippingStatus     String? // descripcion cruda de la transportadora
+  shippingUpdatedAt  DateTime?
   // Como salio el envio: 'coordinadora' (null = legado) | 'skydropx' |
   // 'domicilio' (transportadora propia: sin guia, sin rastreo y sin link — por
   // eso en domicilio guideNumber se queda NULL, que es lo que lo mantiene
   // fuera del poll de rastreo).
-  shippingProvider     String?
+  shippingProvider   String?
   // Id del shipment en Skydropx (para el rastreo por API).
-  skydropxShipmentId   String?
+  skydropxShipmentId String?
 
   // GUIA DE ADDI (Addi Logistics): Addi genera la guia de Coordinadora de los
   // pedidos de su marketplace. Columnas PROPIAS a proposito, fuera de
@@ -522,15 +527,15 @@ model Order {
 
   // Confirmacion de direccion por WhatsApp: el cliente confirma o
   // modifica su direccion desde el mensaje de confirmacion del pedido.
-  addressStatus        String? // null=sin responder | confirmed | modified
-  confirmedAddress     String? // texto de la nueva direccion cuando modified
-  addressConfirmedAt   DateTime?
+  addressStatus      String? // null=sin responder | confirmed | modified
+  confirmedAddress   String? // texto de la nueva direccion cuando modified
+  addressConfirmedAt DateTime?
 
   // "Tomar pedido": quien lo tomo queda a cargo (nadie mas puede tomarlo).
   // Nombre denormalizado para pintar la ficha sin joins.
-  claimedById          String?
-  claimedByName        String?
-  claimedAt            DateTime?
+  claimedById   String?
+  claimedByName String?
+  claimedAt     DateTime?
 
   // Cuando se FACTURO. Denormalizada para poder ORDENAR Facturados por ella:
   // la fecha vive en los eventos, y Prisma no sabe ordenar por el maximo de una
@@ -544,8 +549,8 @@ model Order {
   packedById           String?
   packedByName         String?
   marketplaceCreatedAt DateTime
-  receivedAt           DateTime @default(now())
-  updatedAt            DateTime @updatedAt
+  receivedAt           DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
   rawPayload           Json
 
   items         OrderItem[]
@@ -554,7 +559,7 @@ model Order {
   reads         OrderRead[]
   reactions     OrderReaction[]
   superMentions SuperMentionAlert[]
-  warehouse     Warehouse?  @relation(fields: [warehouseId], references: [id], onDelete: SetNull)
+  warehouse     Warehouse?          @relation(fields: [warehouseId], references: [id], onDelete: SetNull)
 
   // La CUENTA entra en la clave: el orderId de VTEX solo es unico dentro de una
   // tienda, asi que con dos cuentas conectadas el pedido de la segunda pisaba
@@ -587,11 +592,11 @@ model OrderItem {
 // Conversacion por pedido (el "chat" que se abre en el drawer de la sede).
 // Mensajes de texto y, mas adelante, la Foto IMEI como adjunto (kind='imei_photo').
 model OrderMessage {
-  id             String   @id @default(cuid())
+  id             String    @id @default(cuid())
   orderId        String
   authorId       String
   authorName     String
-  kind           String   @default("text") // text | imei_photo | system
+  kind           String    @default("text") // text | imei_photo | system
   body           String?
   // Adjunto (foto IMEI / documentos). Nullable hasta que exista storage (R2/S3).
   attachmentKey  String?
@@ -610,7 +615,7 @@ model OrderMessage {
   // Ultima edicion del texto (null = nunca se edito). Las versiones
   // anteriores viven en OrderMessageEdit; solo los administradores las ven.
   editedAt       DateTime?
-  createdAt      DateTime @default(now())
+  createdAt      DateTime  @default(now())
 
   order     Order              @relation(fields: [orderId], references: [id], onDelete: Cascade)
   reactions MessageReaction[]
@@ -768,8 +773,10 @@ model Warranty {
   createdAt         DateTime  @default(now())
   updatedAt         DateTime  @updatedAt
 
-  messages WarrantyMessage[]
-  events   WarrantyEvent[]
+  messages      WarrantyMessage[]
+  events        WarrantyEvent[]
+  reads         WarrantyRead[]
+  superMentions SuperMentionAlert[]
 
   @@index([status, receivedAt])
   @@index([serial])
@@ -789,11 +796,27 @@ model WarrantyMessage {
   attachmentName String?
   authorId       String
   authorName     String
+  /// userIds mencionados con @ (como OrderMessage.mentions).
+  mentions       String[] @default([])
   createdAt      DateTime @default(now())
 
   warranty Warranty @relation(fields: [warrantyId], references: [id], onDelete: Cascade)
 
   @@index([warrantyId, createdAt])
+}
+
+/// Hasta cuando leyo cada usuario la conversacion de una garantia (como
+/// OrderRead): una mencion queda "sin leer" si es posterior.
+model WarrantyRead {
+  id         String   @id @default(cuid())
+  warrantyId String
+  userId     String
+  lastReadAt DateTime @default(now())
+
+  warranty Warranty @relation(fields: [warrantyId], references: [id], onDelete: Cascade)
+
+  @@unique([warrantyId, userId])
+  @@index([userId])
 }
 
 /// Motivos de cierre que agrega el equipo (ademas de los fijos). Quedan para

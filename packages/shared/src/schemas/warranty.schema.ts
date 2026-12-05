@@ -320,12 +320,20 @@ export const warrantyMessageSchema = z.object({
   attachmentName: z.string().nullable(),
   authorId: z.string(),
   authorName: z.string(),
+  /** userIds mencionados con @ (como en la conversacion de los pedidos). */
+  mentions: z.array(z.string()).default([]),
   createdAt: z.string(),
 });
 export type WarrantyMessage = z.infer<typeof warrantyMessageSchema>;
 
 export const createWarrantyMessageSchema = z.object({
   body: z.string().trim().min(1).max(4000),
+  /** userIds mencionados; el server los valida contra el equipo. */
+  mentions: z.array(z.string()).max(20).optional(),
+  /** SUPER MENCION a todos (@todos): alerta modal + sonido a todo el equipo. */
+  mentionAll: z.boolean().optional(),
+  /** SUPER MENCION individual (📢@Nombre): la misma alerta, solo a esas personas. */
+  superMentions: z.array(z.string()).max(20).optional(),
 });
 export type CreateWarrantyMessageInput = z.infer<typeof createWarrantyMessageSchema>;
 

@@ -21,7 +21,9 @@ import {
   warrantyResolutionLabel,
   warrantyStatusLabel,
   warrantyStatusSlug,
+  type CreateWarrantyMessageInput,
   type ListWarrantiesQuery,
+  type MentionItem,
   type WarrantyBuiltinResolution,
   type WarrantyBuiltinStatus,
   type WarrantyDetail,
@@ -44,6 +46,7 @@ import { Prisma } from '.prisma/tenant-client';
 import { isAdmin } from '../../common/rbac';
 import type { AuthContext } from '../../common/types/authenticated-request';
 import { ControlPlaneService } from '../../infrastructure/prisma/control-plane.service';
+import { PushService } from '../../infrastructure/push/push.service';
 import { RealtimeService } from '../../infrastructure/realtime/realtime.service';
 import { StorageService } from '../../infrastructure/storage/storage.service';
 import { getTenantContext } from '../../infrastructure/tenant-context';
@@ -76,6 +79,11 @@ const EDITABLE_FIELDS = [
 ] as const;
 
 const DATE_FIELDS = new Set(['receivedAt', 'purchaseDate']);
+
+/** Radicado como se ve en la app: #0012. */
+function radicadoLabel(n: number): string {
+  return `#${String(n).padStart(4, '0')}`;
+}
 
 /** Nombre visible del usuario (cae al correo si no tiene nombre). */
 function displayName(auth: AuthContext): string {
@@ -265,6 +273,7 @@ export class WarrantiesService {
     private readonly storage: StorageService,
     private readonly realtime: RealtimeService,
     private readonly control: ControlPlaneService,
+    private readonly push: PushService,
   ) {}
 
   // === Lista ===
@@ -972,21 +981,88 @@ export class WarrantiesService {
     return Promise.all(rows.map((r) => this.toMessage(r)));
   }
 
-  async postMessage(id: string, body: string, auth: AuthContext): Promise<WarrantyMessageDto> {
+  async postMessage(
+    id: string,
+    input: CreateWarrantyMessageInput,
+    auth: AuthContext,
+  ): Promise<WarrantyMessageDto> {
     const { prisma } = getTenantContext();
-    await this.assertExists(id);
+    const warranty = await this.messageTarget(id);
+    const body = input.body.trim().slice(0, 4000);
+    const resolved = await this.resolveMentions(
+      input.mentions,
+      input.mentionAll === true,
+      input.superMentions,
+      auth,
+    );
     const msg = await prisma.warrantyMessage.create({
       data: {
         warrantyId: id,
         kind: 'text',
-        body: body.trim().slice(0, 4000),
+        body,
+        mentions: resolved.mentions,
         authorId: auth.userId,
         authorName: displayName(auth),
       },
     });
     await prisma.warranty.update({ where: { id }, data: { updatedAt: new Date() } });
     await this.announce(id);
+    await this.announceMessage(warranty, msg, { ...resolved, preview: body, auth });
     return this.toMessage(msg);
+  }
+
+  /** Hasta donde leyo el usuario la conversacion (sus menciones quedan leidas). */
+  async markRead(id: string, auth: AuthContext): Promise<{ ok: true }> {
+    await this.assertExists(id);
+    await this.touchRead(id, auth.userId);
+    return { ok: true };
+  }
+
+  /**
+   * Menciones a mi en conversaciones de garantias (pagina "Menciones", junto
+   * a las de los pedidos): mas reciente primero y si siguen sin leer.
+   */
+  async mentionsFeed(auth: AuthContext): Promise<MentionItem[]> {
+    const { prisma } = getTenantContext();
+    const messages = await prisma.warrantyMessage.findMany({
+      where: { mentions: { has: auth.userId } },
+      orderBy: { createdAt: 'desc' },
+      take: 100,
+      select: {
+        id: true,
+        warrantyId: true,
+        authorName: true,
+        kind: true,
+        body: true,
+        attachmentName: true,
+        createdAt: true,
+        warranty: { select: { number: true, customerName: true, store: true } },
+      },
+    });
+    if (messages.length === 0) return [];
+    const reads = await prisma.warrantyRead.findMany({
+      where: {
+        userId: auth.userId,
+        warrantyId: { in: [...new Set(messages.map((m) => m.warrantyId))] },
+      },
+      select: { warrantyId: true, lastReadAt: true },
+    });
+    const lastRead = new Map(reads.map((r) => [r.warrantyId, r.lastReadAt.getTime()]));
+    return messages.map((m) => ({
+      messageId: m.id,
+      orderId: '',
+      externalId: radicadoLabel(m.warranty.number),
+      customerName: m.warranty.customerName,
+      warehouseId: null,
+      warehouseName: m.warranty.store,
+      stage: 'general' as const,
+      author: m.authorName,
+      body: m.body ?? (m.kind === 'file' ? `📎 ${m.attachmentName ?? 'Archivo'}` : ''),
+      createdAt: m.createdAt.toISOString(),
+      unread: m.createdAt.getTime() > (lastRead.get(m.warrantyId) ?? 0),
+      source: 'warranty' as const,
+      warrantyId: m.warrantyId,
+    }));
   }
 
   /**
@@ -1000,9 +1076,10 @@ export class WarrantiesService {
     tagRaw: string | undefined,
     caption: string | undefined,
     auth: AuthContext,
+    extras: { mentions?: string[]; mentionAll?: boolean; superMentions?: string[] } = {},
   ): Promise<WarrantyMessageDto> {
     const { tenantId, prisma } = getTenantContext();
-    await this.assertExists(id);
+    const warranty = await this.messageTarget(id);
     if (!this.storage.isConfigured()) {
       throw new BadRequestException('El almacenamiento de archivos no está configurado.');
     }
@@ -1015,11 +1092,23 @@ export class WarrantiesService {
     const key = `tenants/${tenantId}/warranties/${id}/${slugForKey(originalName)}-${randomUUID()}${extFromNameOrMime(originalName, mime)}`;
     await this.storage.put(key, file.buffer, mime, contentDisposition(originalName));
 
+    // El pie se trata como cualquier texto de la conversacion: sus @menciones
+    // avisan y @todos / 📢@Nombre son super mencion (como en los pedidos).
+    const text = caption?.trim().slice(0, 2000) || null;
+    const resolved = text
+      ? await this.resolveMentions(
+          extras.mentions,
+          extras.mentionAll === true,
+          extras.superMentions,
+          auth,
+        )
+      : { mentions: [], superRecipients: [], personalSupers: [] };
     const msg = await prisma.warrantyMessage.create({
       data: {
         warrantyId: id,
         kind: 'file',
-        body: caption?.trim().slice(0, 2000) || null,
+        body: text,
+        mentions: resolved.mentions,
         tag,
         attachmentKey: key,
         attachmentMime: mime,
@@ -1030,6 +1119,11 @@ export class WarrantiesService {
     });
     await prisma.warranty.update({ where: { id }, data: { updatedAt: new Date() } });
     await this.announce(id);
+    await this.announceMessage(warranty, msg, {
+      ...resolved,
+      preview: text ?? `📎 ${originalName}`,
+      auth,
+    });
     return this.toMessage(msg);
   }
 
@@ -1077,6 +1171,176 @@ export class WarrantiesService {
   }
 
   // === Helpers ===
+
+  /** Lo que hace falta de la garantia para avisar de un mensaje. */
+  private async messageTarget(
+    id: string,
+  ): Promise<{ id: string; number: number; customerName: string }> {
+    const { prisma } = getTenantContext();
+    const found = await prisma.warranty.findUnique({
+      where: { id },
+      select: { id: true, number: true, customerName: true },
+    });
+    if (!found) throw new NotFoundException('Garantía no encontrada');
+    return found;
+  }
+
+  /**
+   * Menciones validas del mensaje (miembros del equipo). @todos = TODO el
+   * equipo menos el autor (las garantias las ven todos); 📢@Nombre = super
+   * mencion solo a esas personas. Ambas tambien cuentan como mencion normal.
+   */
+  private async resolveMentions(
+    requested: string[] | undefined,
+    mentionAll: boolean,
+    superRequested: string[] | undefined,
+    auth: AuthContext,
+  ): Promise<{ mentions: string[]; superRecipients: string[]; personalSupers: string[] }> {
+    const wanted = [...(requested ?? []), ...(superRequested ?? [])];
+    if (wanted.length === 0 && !mentionAll) {
+      return { mentions: [], superRecipients: [], personalSupers: [] };
+    }
+    const { tenantId } = getTenantContext();
+    const members = await this.control.membership.findMany({
+      where: { tenantId },
+      select: { userId: true },
+    });
+    const valid = new Set(members.map((m) => m.userId));
+    const personalSupers = [
+      ...new Set((superRequested ?? []).filter((id) => valid.has(id) && id !== auth.userId)),
+    ];
+    const everyone = mentionAll
+      ? members.map((m) => m.userId).filter((id) => id !== auth.userId)
+      : [];
+    const superRecipients = [...new Set([...everyone, ...personalSupers])];
+    const mentions = [
+      ...new Set([...(requested ?? []).filter((id) => valid.has(id)), ...superRecipients]),
+    ];
+    return { mentions, superRecipients, personalSupers };
+  }
+
+  /** "Leido hasta ahora" de un usuario en una garantia. */
+  private async touchRead(warrantyId: string, userId: string): Promise<void> {
+    const { prisma } = getTenantContext();
+    await prisma.warrantyRead.upsert({
+      where: { warrantyId_userId: { warrantyId, userId } },
+      create: { warrantyId, userId, lastReadAt: new Date() },
+      update: { lastReadAt: new Date() },
+    });
+  }
+
+  /**
+   * Avisa de un mensaje NUEVO de la conversacion, igual que en los pedidos:
+   * alertas de super mencion (persisten hasta cerrarlas), evento en vivo para
+   * la campana/sonido de los mencionados y participantes, y web push. Todo
+   * best-effort: el mensaje ya se guardo.
+   */
+  private async announceMessage(
+    warranty: { id: string; number: number; customerName: string },
+    msg: { id: string; kind: string; createdAt: Date },
+    opts: {
+      mentions: string[];
+      superRecipients: string[];
+      personalSupers: string[];
+      preview: string;
+      auth: AuthContext;
+    },
+  ): Promise<void> {
+    const { tenantId, prisma } = getTenantContext();
+    const { mentions, superRecipients, personalSupers, auth } = opts;
+    const personal = new Set(personalSupers);
+    const author = displayName(auth);
+    const label = radicadoLabel(warranty.number);
+
+    if (superRecipients.length > 0) {
+      try {
+        await prisma.superMentionAlert.createMany({
+          data: superRecipients.map((userId) => ({
+            warrantyId: warranty.id,
+            messageId: msg.id,
+            userId,
+            authorName: author,
+            preview: opts.preview.slice(0, 140),
+            scope: personal.has(userId) ? 'personal' : 'all',
+          })),
+        });
+      } catch (err) {
+        this.logger.warn(
+          `Alertas de super mencion de ${msg.id} no guardadas: ${err instanceof Error ? err.message : err}`,
+        );
+      }
+    }
+
+    // Quien escribio en la conversacion (para avisarle de lo nuevo, como en
+    // los pedidos) y a quien se le mueve la pagina de Menciones.
+    let participants: string[] = [auth.userId];
+    try {
+      const thread = await prisma.warrantyMessage.findMany({
+        where: { warrantyId: warranty.id, kind: { not: 'system' } },
+        select: { authorId: true },
+        distinct: ['authorId'],
+      });
+      participants = [...new Set([...thread.map((m) => m.authorId), auth.userId])];
+    } catch (err) {
+      this.logger.warn(
+        `Participantes de la garantia ${warranty.id} no disponibles: ${err instanceof Error ? err.message : err}`,
+      );
+    }
+    await this.realtime.publish(tenantId, {
+      kind: 'warranty.message',
+      warrantyId: warranty.id,
+      number: warranty.number,
+      radicado: label,
+      customerName: warranty.customerName,
+      messageId: msg.id,
+      messageKind: msg.kind,
+      authorId: auth.userId,
+      authorName: author,
+      body: opts.preview,
+      mentions,
+      participantIds: participants,
+      feedUserIds: [...new Set([auth.userId, ...mentions])],
+      superMention: superRecipients.length > 0,
+      superMentionIds: superRecipients,
+      personalSuperIds: personalSupers,
+      createdAt: msg.createdAt.toISOString(),
+    });
+    await this.touchRead(warranty.id, auth.userId).catch(() => undefined);
+
+    const url = `/garantias?g=${warranty.id}`;
+    const preview = opts.preview.slice(0, 120);
+    const mentioned = new Set(mentions.filter((id) => id !== auth.userId));
+    const supers = new Set(superRecipients);
+    const others = participants.filter((id) => id !== auth.userId && !mentioned.has(id));
+    const base = {
+      body: preview,
+      url,
+      author,
+      msg: preview,
+      customer: warranty.customerName,
+      sede: `GARANTÍA ${label}`,
+    };
+    void Promise.all([
+      this.push.sendToUsers(
+        [...mentioned].filter((id) => supers.has(id)),
+        {
+          ...base,
+          title: `📢 SÚPER MENCIÓN · Garantía ${label} · ${warranty.customerName}`,
+        },
+      ),
+      this.push.sendToUsers(
+        [...mentioned].filter((id) => !supers.has(id)),
+        {
+          ...base,
+          title: `Garantía ${label} · ${warranty.customerName}`,
+        },
+      ),
+      this.push.sendToUsers(others, {
+        ...base,
+        title: `Garantía ${label} · ${warranty.customerName}`,
+      }),
+    ]).catch(() => undefined);
+  }
 
   private async assertExists(id: string): Promise<void> {
     const { prisma } = getTenantContext();
@@ -1191,6 +1455,7 @@ export class WarrantiesService {
       attachmentName: m.attachmentName,
       authorId: m.authorId,
       authorName: m.authorName,
+      mentions: m.mentions ?? [],
       createdAt: m.createdAt.toISOString(),
     };
   }

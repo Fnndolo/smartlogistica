@@ -404,7 +404,14 @@ export function WarrantiesClient() {
           }}
         />
       ) : null}
-      {openId ? <WarrantyDrawer id={openId} onClose={() => setParams({ g: null })} /> : null}
+      {openId ? (
+        <WarrantyDrawer
+          id={openId}
+          // Desde una mencion: &msg= salta a ese mensaje de la conversacion.
+          focusMessageId={searchParams.get('msg')}
+          onClose={() => setParams({ g: null, msg: null })}
+        />
+      ) : null}
       {/* Archivos subiendo por detras: el aviso, solo con el panel cerrado. */}
       {!openId ? <UploadTray onOpen={(id) => setParams({ g: id })} /> : null}
     </div>
