@@ -1275,7 +1275,17 @@ function Conversation({
             </div>
           </div>
         ) : null}
-        <div className="flex items-end gap-2">
+        <div className="relative flex items-end gap-2">
+          {/* Lista de mencionar: sobre TODA la fila (en el cel, ancho completo). */}
+          {mention ? (
+            <MentionDropdown
+              query={mention.query}
+              matches={mentionMatches}
+              onPick={pickMention}
+              onPickAll={pickMentionAll}
+              className="md:left-12"
+            />
+          ) : null}
           <button
             type="button"
             onClick={() => fileInput.current?.click()}
@@ -1298,15 +1308,7 @@ function Conversation({
               stageFiles(files);
             }}
           />
-          <div className="relative flex min-w-0 flex-1">
-            {mention ? (
-              <MentionDropdown
-                query={mention.query}
-                matches={mentionMatches}
-                onPick={pickMention}
-                onPickAll={pickMentionAll}
-              />
-            ) : null}
+          <div className="flex min-w-0 flex-1">
             <textarea
               ref={textareaRef}
               value={text}
