@@ -70,10 +70,12 @@ export function MentionText({
 /**
  * Lista de "Mencionar" que se abre al escribir @ en el compositor:
  *  - 📢 @todos: super mencion a todo el equipo.
- *  - Cada miembro: tocar la fila lo menciona normal; el boton "📢 Súper" le
- *    hace una SUPER MENCION individual (le llega la alerta con sonido a el
- *    solo, igual que @todos).
- * Va dentro de un contenedor `relative` y se pinta encima del campo.
+ *  - Cada miembro: tocar la fila lo menciona normal; la pastilla "📢 Súper"
+ *    le hace una SUPER MENCION individual (le llega la alerta con sonido a
+ *    el solo, igual que @todos).
+ * Va dentro de la FILA del compositor (`relative`) y se pinta encima: en el
+ * cel ocupa todo el ancho (filas de 44px para el dedo); en el pc, 320px
+ * alineada con el campo (el caller pasa el `md:left-*`).
  */
 export function MentionDropdown({
   query,
@@ -93,28 +95,34 @@ export function MentionDropdown({
   return (
     <div
       className={cn(
-        'absolute bottom-full left-0 z-20 mb-2 w-72 max-w-full overflow-hidden rounded-lg border border-border bg-popover p-1 shadow-lg',
+        'absolute bottom-full left-0 right-0 z-20 mb-2 max-h-[min(360px,50dvh)] overflow-y-auto overscroll-contain rounded-xl border border-border bg-popover p-1 shadow-lg md:right-auto md:w-80',
         className,
       )}
       // Que tocar la lista no le quite el foco al campo (bajaba el teclado).
       onMouseDown={(e) => e.preventDefault()}
     >
-      <p className="px-2 pb-1 pt-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
-        Mencionar
-      </p>
+      <div className="flex items-center justify-between gap-2 px-2 pb-1 pt-1.5">
+        <p className="text-[10px] font-medium uppercase tracking-[0.08em] text-muted-foreground">
+          Mencionar
+        </p>
+        <p className="flex items-center gap-1 truncate text-[10.5px] text-muted-foreground">
+          <Megaphone className="h-3 w-3 shrink-0 text-amber-600 dark:text-amber-400" />
+          Súper = alerta con sonido
+        </p>
+      </div>
       {showAll ? (
         <button
           type="button"
           onClick={onPickAll}
-          className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-amber-500/10"
+          className="flex min-h-11 w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left text-sm transition-colors hover:bg-amber-500/10 md:min-h-0"
         >
-          <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-amber-500/20 text-amber-600 dark:text-amber-400">
-            <Megaphone className="h-3.5 w-3.5" />
+          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-amber-500/20 text-amber-600 dark:text-amber-400 md:h-7 md:w-7">
+            <Megaphone className="h-4 w-4 md:h-3.5 md:w-3.5" />
           </span>
           <span className="min-w-0">
             <span className="block truncate font-medium">@todos</span>
-            <span className="block truncate text-[11px] text-muted-foreground">
-              Súper mención: alerta a todo el equipo
+            <span className="block truncate text-[11.5px] text-muted-foreground md:text-[11px]">
+              Súper mención a todo el equipo
             </span>
           </span>
         </button>
@@ -122,19 +130,21 @@ export function MentionDropdown({
       {matches.map((m) => (
         <div
           key={m.userId}
-          className="group flex items-center gap-1 rounded-md pr-1 transition-colors hover:bg-muted"
+          className="flex items-center gap-1.5 rounded-lg pr-1.5 transition-colors hover:bg-muted"
         >
           <button
             type="button"
             onClick={() => onPick(m, false)}
-            className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-left text-sm"
+            className="flex min-h-11 min-w-0 flex-1 items-center gap-2.5 px-2 py-1.5 text-left text-sm md:min-h-0"
           >
-            <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-accent/10 text-[11px] font-semibold text-accent-ink">
+            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent/10 text-[11.5px] font-semibold text-accent-ink md:h-7 md:w-7 md:text-[11px]">
               {initialsOf(mentionName(m))}
             </span>
             <span className="min-w-0">
               <span className="block truncate font-medium">{mentionName(m)}</span>
-              <span className="block truncate text-[11px] text-muted-foreground">{m.email}</span>
+              <span className="block truncate text-[11.5px] text-muted-foreground md:text-[11px]">
+                {m.email}
+              </span>
             </span>
           </button>
           <button
@@ -142,7 +152,9 @@ export function MentionDropdown({
             onClick={() => onPick(m, true)}
             title={`Súper mención a ${mentionName(m)}: le llega la alerta con sonido solo a esta persona`}
             aria-label={`Súper mención a ${mentionName(m)}`}
-            className="flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-[11px] font-semibold text-amber-700 opacity-70 transition hover:bg-amber-500/15 hover:opacity-100 group-hover:opacity-100 dark:text-amber-400"
+            // Siempre visible (en el cel no hay "hover" que la encienda) y del
+            // tamaño del dedo: 36px de alto en cel, 28px en pc.
+            className="flex h-9 shrink-0 items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/10 px-3 text-[12px] font-semibold text-amber-700 transition hover:border-amber-500/50 hover:bg-amber-500/20 active:scale-95 dark:text-amber-400 md:h-7 md:px-2.5 md:text-[11px]"
           >
             <Megaphone className="h-3.5 w-3.5" />
             Súper

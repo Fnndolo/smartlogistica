@@ -2563,7 +2563,17 @@ function ConversacionTab({
         ) : null}
         {/* items-end: si el campo crece a varias lineas, los botones quedan
             abajo (como WhatsApp). */}
-        <div className="flex items-end gap-2">
+        <div className="relative flex items-end gap-2">
+          {/* Lista de mencionar: sobre TODA la fila (en el cel, ancho completo). */}
+          {mention ? (
+            <MentionDropdown
+              query={mention.query}
+              matches={mentionMatches}
+              onPick={pickMention}
+              onPickAll={pickMentionAll}
+              className="md:left-11"
+            />
+          ) : null}
           {/* Adjuntar foto (IMEI / serial) */}
           <div className="relative h-10 md:h-9">
             <Button
@@ -2681,14 +2691,6 @@ function ConversacionTab({
             onChange={(e) => onAttachmentFile(e.target.files)}
           />
           <div className="relative flex-1">
-            {mention ? (
-              <MentionDropdown
-                query={mention.query}
-                matches={mentionMatches}
-                onPick={pickMention}
-                onPickAll={pickMentionAll}
-              />
-            ) : null}
             <textarea
               ref={textareaRef}
               value={text}
