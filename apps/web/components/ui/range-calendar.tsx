@@ -7,6 +7,8 @@ import { cn } from '@/lib/utils';
 /**
  * Calendario de RANGO (uno o dos meses) para los filtros de fecha. Trabaja con
  * dias 'YYYY-MM-DD' (ya en hora Colombia): sin zonas horarias aqui adentro.
+ *  - Cada mes se mueve SOLO con sus flechas (el otro se queda quieto); el de
+ *    la izquierda siempre va antes que el de la derecha.
  *  - Primer clic: inicio. Segundo: fin (si es anterior, se invierten).
  *  - Mientras se elige el fin, el pase del mouse ya pinta el rango.
  *  - Los dias despues de `max` (hoy) no se pueden elegir.
@@ -48,6 +50,11 @@ export function monthOf(day: Ymd): MonthRef {
   return { year: Number(day.slice(0, 4)), month: Number(day.slice(5, 7)) - 1 };
 }
 
+/** Meses como numero corrido, para compararlos. */
+export function monthIndex(ref: MonthRef): number {
+  return ref.year * 12 + ref.month;
+}
+
 export function addMonths(ref: MonthRef, n: number): MonthRef {
   const total = ref.year * 12 + ref.month + n;
   return { year: Math.floor(total / 12), month: ((total % 12) + 12) % 12 };
@@ -75,10 +82,10 @@ function monthCells(ref: MonthRef): (Ymd | null)[] {
 }
 
 export interface RangeCalendarProps {
-  /** Mes que va a la DERECHA (el mas reciente); con 2 meses, el otro es el anterior. */
-  month: MonthRef;
-  months: 1 | 2;
-  onMonthChange: (month: MonthRef) => void;
+  /** Los meses a la vista, de izquierda a derecha (1 o 2, en orden). */
+  months: MonthRef[];
+  /** Una flecha movio el mes de la posicion `index`. */
+  onMonthChange: (index: number, month: MonthRef) => void;
   start: Ymd | null;
   end: Ymd | null;
   /** Dia bajo el puntero mientras se elige el fin (vista previa del rango). */
@@ -93,7 +100,6 @@ export interface RangeCalendarProps {
 }
 
 export function RangeCalendar({
-  month,
   months,
   onMonthChange,
   start,
@@ -105,10 +111,8 @@ export function RangeCalendar({
   max,
   large = false,
 }: RangeCalendarProps) {
-  const shown = months === 2 ? [addMonths(month, -1), month] : [month];
-  // No se avanza mas alla del mes de `max` (hoy): no hay nada que filtrar.
-  const maxMonth = monthOf(max);
-  const canNext = month.year * 12 + month.month < maxMonth.year * 12 + maxMonth.month;
+  // Ninguno pasa del mes de `max` (hoy): despues no hay nada que filtrar.
+  const maxIdx = monthIndex(monthOf(max));
 
   // Rango a pintar: el elegido, o la vista previa mientras se busca el fin.
   let lo: Ymd | null = null;
@@ -126,26 +130,29 @@ export function RangeCalendar({
 
   return (
     <div className={cn('flex gap-6', large && 'w-full')} onMouseLeave={() => onHover(null)}>
-      {shown.map((ref, idx) => {
-        const first = idx === 0;
-        const last = idx === shown.length - 1;
+      {months.map((ref, idx) => {
         const cells = monthCells(ref);
+        const here = monthIndex(ref);
+        // Sin chocar con el vecino: asi nunca se ven dos veces el mismo mes.
+        const prevBlocked = idx > 0 && here - 1 <= monthIndex(months[idx - 1]!);
+        const nextBlocked =
+          here + 1 > maxIdx ||
+          (idx < months.length - 1 && here + 1 >= monthIndex(months[idx + 1]!));
         return (
           <div key={`${ref.year}-${ref.month}`} className={cn(large ? 'w-full' : 'w-[252px]')}>
             <div className="mb-2 flex h-8 items-center">
               <NavButton
                 dir="prev"
-                hidden={!first}
-                onClick={() => onMonthChange(addMonths(month, -1))}
+                disabled={prevBlocked}
+                onClick={() => onMonthChange(idx, addMonths(ref, -1))}
               />
               <p className="flex-1 text-center text-[13px] font-semibold tracking-[-0.01em]">
                 {MONTH_NAMES[ref.month]} <span className="text-muted-foreground">{ref.year}</span>
               </p>
               <NavButton
                 dir="next"
-                hidden={!last}
-                disabled={!canNext}
-                onClick={() => onMonthChange(addMonths(month, 1))}
+                disabled={nextBlocked}
+                onClick={() => onMonthChange(idx, addMonths(ref, 1))}
               />
             </div>
             <div className="grid grid-cols-7">
@@ -232,16 +239,13 @@ export function RangeCalendar({
 
 function NavButton({
   dir,
-  hidden,
   disabled,
   onClick,
 }: {
   dir: 'prev' | 'next';
-  hidden: boolean;
   disabled?: boolean;
   onClick: () => void;
 }) {
-  if (hidden) return <span className="h-8 w-8" />;
   const Icon = dir === 'prev' ? ChevronLeft : ChevronRight;
   return (
     <button
