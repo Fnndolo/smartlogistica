@@ -16,7 +16,9 @@ import { ArrowRight, Calendar, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import {
   RangeCalendar,
+  addMonths,
   daysBetween,
+  monthIndex,
   monthOf,
   type MonthRef,
   type Ymd,
@@ -41,6 +43,16 @@ type QuickPreset = Exclude<(typeof PRESETS)[number]['value'], 'custom'>;
 interface Draft {
   start: Ymd | null;
   end: Ymd | null;
+}
+
+/** Los dos meses a la vista (izquierda, derecha); cada uno con sus flechas. */
+type Views = [MonthRef, MonthRef];
+
+/** Al abrir: el final (o hoy) a la derecha; el inicio a la izquierda si cae antes. */
+function viewsFor(start: Ymd | null, end: Ymd | null, today: Ymd): Views {
+  const right = monthOf(end ?? today);
+  const left = start ? monthOf(start) : null;
+  return [left && monthIndex(left) < monthIndex(right) ? left : addMonths(right, -1), right];
 }
 
 /** Cel: hoja inferior con un mes grande · tablet: un mes · pc: dos meses. */
@@ -82,7 +94,7 @@ export function DateRangeFilter({ label: fieldLabel = 'Creado' }: { label?: stri
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState<Draft>({ start: null, end: null });
   const [hover, setHover] = useState<Ymd | null>(null);
-  const [view, setView] = useState<MonthRef>(() => monthOf(todayYmdInColombia()));
+  const [views, setViews] = useState<Views>(() => viewsFor(null, null, todayYmdInColombia()));
   const [pos, setPos] = useState<CSSProperties | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -101,7 +113,7 @@ export function DateRangeFilter({ label: fieldLabel = 'Creado' }: { label?: stri
     const start = from ? isoToYmdInColombia(from) : null;
     const end = to ? isoToYmdInColombia(to) : null;
     setDraft({ start, end });
-    setView(monthOf(end ?? todayYmdInColombia()));
+    setViews(viewsFor(start, end, todayYmdInColombia()));
     setHover(null);
     setOpen(true);
   };
@@ -168,7 +180,7 @@ export function DateRangeFilter({ label: fieldLabel = 'Creado' }: { label?: stri
   useLayoutEffect(() => {
     if (!open || layout === 'sheet') return;
     place();
-  }, [open, layout, view, place]);
+  }, [open, layout, views, place]);
 
   useEffect(() => {
     if (!open) return;
@@ -224,8 +236,8 @@ export function DateRangeFilter({ label: fieldLabel = 'Creado' }: { label?: stri
       hover={hover}
       onHover={setHover}
       onPick={pick}
-      view={view}
-      onView={setView}
+      views={views}
+      onViews={setViews}
       today={today}
       onPreset={applyPreset}
       onApply={applyDraft}
@@ -310,8 +322,8 @@ export function DateRangePanel({
   hover,
   onHover,
   onPick,
-  view,
-  onView,
+  views,
+  onViews,
   today,
   onPreset,
   onApply,
@@ -326,8 +338,8 @@ export function DateRangePanel({
   hover: Ymd | null;
   onHover: (day: Ymd | null) => void;
   onPick: (day: Ymd) => void;
-  view: MonthRef;
-  onView: (m: MonthRef) => void;
+  views: Views;
+  onViews: (v: Views) => void;
   today: Ymd;
   onPreset: (value: QuickPreset) => void;
   onApply: () => void;
@@ -364,11 +376,14 @@ export function DateRangePanel({
     </div>
   );
 
+  // Con dos meses, el de la izquierda SIEMPRE antes que el de la derecha (si
+  // el cel movio el unico mes hacia atras, aqui se reacomoda).
+  const [l, r] = views;
+  const left = monthIndex(l) < monthIndex(r) ? l : addMonths(r, -1);
   const calendar = (
     <RangeCalendar
-      month={view}
-      months={months}
-      onMonthChange={onView}
+      months={months === 2 ? [left, r] : [r]}
+      onMonthChange={(idx, m) => onViews(months === 2 ? (idx === 0 ? [m, r] : [left, m]) : [l, m])}
       start={draft.start}
       end={draft.end}
       hover={hover}
