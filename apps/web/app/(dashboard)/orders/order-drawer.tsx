@@ -19,7 +19,6 @@ import {
   Info,
   Loader2,
   Mail,
-  Megaphone,
   MessageCircle,
   MessageSquare,
   Paperclip,
@@ -81,13 +80,14 @@ import { ImageLightbox, type LightboxImage } from './image-lightbox';
 import { MessageHistoryDialog } from './message-history-dialog';
 import { bumpReaction, topReactions } from './reaction-frequents';
 import {
+  SUPER_MENTION_MARK,
   activeMention,
-  initialsOf,
   matchMembers,
   mentionName,
   mentionsInText,
-  splitMentions,
+  superMentionsInText,
 } from './mention-utils';
+import { MentionDropdown, MentionText } from './mention-ui';
 import { orderDetailQuery, orderMessagesQuery } from './order-queries';
 import { useOrdersStream } from './use-orders-stream';
 
@@ -1759,17 +1759,20 @@ function ConversacionTab({
       mentions,
       replyToId,
       mentionAll,
+      superMentions,
     }: {
       body: string;
       mentions: string[];
       replyToId?: string;
       mentionAll?: boolean;
+      superMentions?: string[];
     }) =>
       api.post<OrderMessage>(`/v1/orders/${orderId}/messages`, {
         body,
         mentions,
         ...(replyToId ? { replyToId } : {}),
         ...(mentionAll ? { mentionAll: true } : {}),
+        ...(superMentions?.length ? { superMentions } : {}),
       }),
     // Envio estilo WhatsApp: el mensaje aparece de inmediato (optimista) y NO se
     // refetchea al terminar (se reemplaza el temporal por el real en su sitio, sin
@@ -1829,6 +1832,7 @@ function ConversacionTab({
         ? {
             mentions: mentionsInText(body, members),
             mentionAll: /(^|\s)@todos(?=\s|$|[.,!?])/i.test(body),
+            superMentions: superMentionsInText(body, members),
             replyToId: replyTo?.id,
           }
         : { replyToId: replyTo?.id };
@@ -1845,6 +1849,8 @@ function ConversacionTab({
         body,
         mentions: mentionsInText(body, members),
         replyToId: replyTo?.id,
+        // "📢@Nombre" = super mencion solo a esa persona.
+        superMentions: superMentionsInText(body, members),
         // "@todos" en el texto = SUPER MENCION (alerta a todo el equipo).
         mentionAll: /(^|\s)@todos(?=\s|$|[.,!?])/i.test(body),
       });
@@ -1915,11 +1921,12 @@ function ConversacionTab({
   };
 
   // Inserta el NOMBRE del miembro elegido en lugar del token `@...` en curso.
-  const pickMention = (member: MemberSummary) => {
+  // Con superMention va con el megafono (📢@Nombre): alerta solo a esa persona.
+  const pickMention = (member: MemberSummary, superMention = false) => {
     if (!mention) return;
     const before = text.slice(0, mention.start);
     const after = text.slice(mention.start + 1 + mention.query.length);
-    const inserted = `@${mentionName(member)} `;
+    const inserted = `${superMention ? SUPER_MENTION_MARK : ''}@${mentionName(member)} `;
     const next = `${before}${inserted}${after}`;
     setText(next);
     setMention(null);
@@ -2175,7 +2182,12 @@ function ConversacionTab({
   const sendAttachment = async (
     sf: StagedFile,
     caption?: string,
-    extras: { mentions?: string[]; mentionAll?: boolean; replyToId?: string } = {},
+    extras: {
+      mentions?: string[];
+      mentionAll?: boolean;
+      superMentions?: string[];
+      replyToId?: string;
+    } = {},
   ) => {
     const tempId = `temp-${sf.id}`;
     // Vista previa LIVIANA si la pre-compresion ya termino (decode al instante).
@@ -2201,6 +2213,9 @@ function ConversacionTab({
       if (caption) fd.append('caption', caption);
       if (extras.mentions?.length) fd.append('mentions', JSON.stringify(extras.mentions));
       if (extras.mentionAll) fd.append('mentionAll', 'true');
+      if (extras.superMentions?.length) {
+        fd.append('superMentions', JSON.stringify(extras.superMentions));
+      }
       if (extras.replyToId) fd.append('replyToId', extras.replyToId);
       const msg = await api.uploadWithProgress<OrderMessage>(
         `/v1/orders/${orderId}/attachment`,
@@ -2548,7 +2563,17 @@ function ConversacionTab({
         ) : null}
         {/* items-end: si el campo crece a varias lineas, los botones quedan
             abajo (como WhatsApp). */}
-        <div className="flex items-end gap-2">
+        <div className="relative flex items-end gap-2">
+          {/* Lista de mencionar: sobre TODA la fila (en el cel, ancho completo). */}
+          {mention ? (
+            <MentionDropdown
+              query={mention.query}
+              matches={mentionMatches}
+              onPick={pickMention}
+              onPickAll={pickMentionAll}
+              className="md:left-11"
+            />
+          ) : null}
           {/* Adjuntar foto (IMEI / serial) */}
           <div className="relative h-10 md:h-9">
             <Button
@@ -2666,50 +2691,6 @@ function ConversacionTab({
             onChange={(e) => onAttachmentFile(e.target.files)}
           />
           <div className="relative flex-1">
-            {mention &&
-            (mentionMatches.length > 0 || 'todos'.startsWith(mention.query.toLowerCase())) ? (
-              <div className="absolute bottom-full left-0 z-20 mb-2 w-64 max-w-full overflow-hidden rounded-lg border border-border bg-popover p-1 shadow-lg">
-                <p className="px-2 pb-1 pt-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
-                  Mencionar
-                </p>
-                {/* SUPER MENCION: alerta modal + sonido a TODO el equipo. */}
-                {'todos'.startsWith(mention.query.toLowerCase()) ? (
-                  <button
-                    type="button"
-                    onClick={pickMentionAll}
-                    className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-amber-500/10"
-                  >
-                    <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-amber-500/20 text-amber-600 dark:text-amber-400">
-                      <Megaphone className="h-3.5 w-3.5" />
-                    </span>
-                    <span className="min-w-0">
-                      <span className="block truncate font-medium">@todos</span>
-                      <span className="block truncate text-[11px] text-muted-foreground">
-                        Súper mención: alerta a todo el equipo
-                      </span>
-                    </span>
-                  </button>
-                ) : null}
-                {mentionMatches.map((m) => (
-                  <button
-                    key={m.userId}
-                    type="button"
-                    onClick={() => pickMention(m)}
-                    className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-muted"
-                  >
-                    <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-accent/10 text-[11px] font-semibold text-accent-ink">
-                      {initialsOf(mentionName(m))}
-                    </span>
-                    <span className="min-w-0">
-                      <span className="block truncate font-medium">{mentionName(m)}</span>
-                      <span className="block truncate text-[11px] text-muted-foreground">
-                        {m.email}
-                      </span>
-                    </span>
-                  </button>
-                ))}
-              </div>
-            ) : null}
             <textarea
               ref={textareaRef}
               value={text}
@@ -2948,63 +2929,6 @@ function SheetOption({
         {hint ? <span className="block text-[12px] text-muted-foreground">{hint}</span> : null}
       </span>
     </button>
-  );
-}
-
-/**
- * Pinta el cuerpo del mensaje resaltando las menciones (@David Castro) como
- * chips, estilo Google Chat. Reconoce nombres CON espacios (y handles legacy)
- * de los miembros del equipo.
- */
-function MentionText({
-  text,
-  mine,
-  members,
-}: {
-  text: string;
-  mine: boolean;
-  members: MemberSummary[];
-}) {
-  const parts = splitMentions(text, members);
-  return (
-    <>
-      {parts.map((part, i) =>
-        part.kind === 'mention' ? (
-          <span
-            key={i}
-            // inline-block + nowrap: el chip salta de linea COMPLETO (como en
-            // Google Chat), nunca se parte a mitad del nombre.
-            className={cn(
-              'inline-block max-w-full truncate rounded-[5px] px-[5px] align-bottom font-medium',
-              mine
-                ? 'bg-accent-foreground/25 text-accent-foreground'
-                : 'bg-accent/10 text-accent-ink',
-            )}
-          >
-            {part.value}
-          </span>
-        ) : (
-          // "@todos" (super mencion) se resalta con su chip ambar propio.
-          part.value.split(/(@todos)/gi).map((piece, j) =>
-            /^@todos$/i.test(piece) ? (
-              <span
-                key={`${i}-${j}`}
-                className={cn(
-                  'inline-block max-w-full truncate rounded-[5px] px-[5px] align-bottom font-semibold',
-                  mine
-                    ? 'bg-accent-foreground/25 text-accent-foreground'
-                    : 'bg-amber-500/15 text-amber-700 dark:text-amber-400',
-                )}
-              >
-                📢 {piece}
-              </span>
-            ) : (
-              <span key={`${i}-${j}`}>{piece}</span>
-            ),
-          )
-        ),
-      )}
-    </>
   );
 }
 

@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { ChevronLeft, ChevronRight, Download, ExternalLink, X } from 'lucide-react';
 
@@ -23,11 +23,14 @@ export function ImageLightbox({
   index,
   onClose,
   onNavigate,
+  actions,
 }: {
   images: LightboxImage[];
   index: number;
   onClose: () => void;
   onNavigate: (index: number) => void;
+  /** Acciones propias de la imagen que se ve (p. ej. su etiqueta en Garantias). */
+  actions?: (index: number) => ReactNode;
 }) {
   const [zoom, setZoom] = useState(false);
   const img = images[index];
@@ -37,16 +40,22 @@ export function ImageLightbox({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') {
+        // Marcado: el panel de atras (que mira defaultPrevented) no se cierra
+        // junto con el visor.
+        e.preventDefault();
+        onClose();
+      }
       if (e.key === 'ArrowLeft' && index > 0) onNavigate(index - 1);
       if (e.key === 'ArrowRight' && index < images.length - 1) onNavigate(index + 1);
     };
-    document.addEventListener('keydown', onKey);
+    // En captura: corre ANTES que los Esc de los paneles (registrados antes).
+    document.addEventListener('keydown', onKey, true);
     // Bloquear el scroll de atras mientras el visor esta abierto.
     const prev = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     return () => {
-      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('keydown', onKey, true);
       document.body.style.overflow = prev;
     };
   }, [index, images.length, onClose, onNavigate]);
@@ -81,6 +90,7 @@ export function ImageLightbox({
             con el drawer abierto, el texto sin enviar y lo editado en Facturar
             o Guia. Con _blank se abre aparte; las URLs del mismo origen y los
             blob: siguen descargando sin abrir nada. */}
+        {actions ? actions(index) : null}
         <a
           href={img.url}
           download={img.name ?? 'imagen'}

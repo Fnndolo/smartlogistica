@@ -27,6 +27,14 @@ export function middleware(request: NextRequest) {
   return NextResponse.next();
 }
 
+/**
+ * El proxy al API (/v1/*) queda POR FUERA del middleware: cuando el middleware
+ * corre, Next guarda el cuerpo de la peticion en memoria con un tope de 10 MB
+ * y corta el resto ("Request body exceeded 10MB"). Un video de mas de 10 MB
+ * llegaba incompleto, el API se quedaba esperando el resto y a los 120 s el
+ * proxy lo daba por perdido. Aqui solo se redirigen PAGINAS; el API valida su
+ * propia sesion.
+ */
 export const config = {
-  matcher: ['/((?!_next/static|_next/image|favicon.ico|.*\\..*).*)'],
+  matcher: ['/((?!v1/|_next/static|_next/image|favicon.ico|.*\\..*).*)'],
 };

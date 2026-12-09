@@ -96,7 +96,12 @@ export const orderMessageHistorySchema = z.object({
 });
 export type OrderMessageHistory = z.infer<typeof orderMessageHistorySchema>;
 
-/** Alerta de SUPER MENCION (@todos) pendiente para el usuario. */
+/**
+ * Alerta de SUPER MENCION pendiente para el usuario. `scope`: 'all' = @todos,
+ * 'personal' = lo nombraron a EL con 📢. `source`: de la conversacion de un
+ * pedido o de una garantia (entonces `orderId` va vacio y `warrantyId` y
+ * `externalId` = radicado).
+ */
 export const superMentionAlertSchema = z.object({
   id: z.string(),
   orderId: z.string(),
@@ -107,6 +112,9 @@ export const superMentionAlertSchema = z.object({
   stage: z.enum(['general', 'pending', 'invoiced']),
   authorName: z.string(),
   preview: z.string(),
+  scope: z.enum(['all', 'personal']).default('all'),
+  source: z.enum(['order', 'warranty']).default('order'),
+  warrantyId: z.string().nullable().default(null),
   createdAt: z.string().datetime(),
 });
 export type SuperMentionAlert = z.infer<typeof superMentionAlertSchema>;
@@ -120,6 +128,8 @@ export const createOrderMessageSchema = z.object({
   // SUPER MENCION (@todos): alerta modal + sonido a todo el equipo con acceso
   // al pedido. El server calcula los destinatarios.
   mentionAll: z.boolean().optional(),
+  // SUPER MENCION individual (📢@Nombre): la misma alerta, solo a esas personas.
+  superMentions: z.array(z.string()).max(20).optional(),
 });
 export type CreateOrderMessageInput = z.infer<typeof createOrderMessageSchema>;
 
@@ -169,6 +179,13 @@ export const mentionItemSchema = z.object({
   body: z.string(),
   createdAt: z.string().datetime(),
   unread: z.boolean(),
+  /**
+   * De donde viene: la conversacion de un pedido o la de una GARANTIA. En una
+   * garantia `orderId` va vacio, `warrantyId` la identifica, `externalId` es el
+   * radicado y `warehouseName` la tienda.
+   */
+  source: z.enum(['order', 'warranty']).default('order'),
+  warrantyId: z.string().nullable().default(null),
 });
 export type MentionItem = z.infer<typeof mentionItemSchema>;
 

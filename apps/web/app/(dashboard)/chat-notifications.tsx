@@ -161,15 +161,51 @@ export function ChatNotifications() {
 
       // Si estoy MIRANDO ese chat ahora mismo, no hay nada que avisar (el
       // mensaje aparece en pantalla): sin sonido, sin toast, sin notificacion.
-      const viewingThisChat =
-        document.visibilityState === 'visible' &&
-        getActiveChat() === String(event.orderId ?? '');
+      // Las garantias se registran como "warranty:<id>".
+      const chatKey =
+        event.kind === 'warranty.message'
+          ? `warranty:${String(event.warrantyId ?? '')}`
+          : String(event.orderId ?? '');
+      const viewingThisChat = document.visibilityState === 'visible' && getActiveChat() === chatKey;
       if (viewingThisChat) return;
 
+      // Las SUPER MENCIONES para MI las maneja SuperMentionAlerts (modal +
+      // fanfarria): sin ding ni toast doble aqui. Con 📢@Nombre la alerta es
+      // solo para esa persona: los demas reciben el aviso normal.
+      const superIds = Array.isArray(event.superMentionIds)
+        ? (event.superMentionIds as unknown[]).map(String)
+        : null;
+      const superForMe = superIds ? superIds.includes(me.id) : event.superMention === true;
+
+      if (event.kind === 'warranty.message') {
+        if (superForMe) return;
+        if (String(event.authorId ?? '') === me.id) return; // lo escribi yo
+        const mentions = Array.isArray(event.mentions) ? (event.mentions as string[]) : [];
+        const participants = Array.isArray(event.participantIds)
+          ? (event.participantIds as string[])
+          : [];
+        const mentioned = mentions.includes(me.id);
+        if (!mentioned && !participants.includes(me.id)) return;
+
+        const author = String(event.authorName ?? 'Alguien');
+        const where = `Garantía ${String(event.radicado ?? '')}`;
+        const body = String(event.body ?? '');
+        const target = `/garantias?g=${String(event.warrantyId ?? '')}`;
+        playNotificationSound();
+        notifyBrowser(
+          mentioned ? `${author} te mencionó · ${where}` : `${author} · ${where}`,
+          body,
+          target,
+        );
+        // El toast de menciones lo da useMentions; aqui el resto.
+        if (!mentioned && document.visibilityState === 'visible') {
+          toast(`${author} · ${where}`, { description: body });
+        }
+        return;
+      }
+
       if (event.kind === 'chat.message') {
-        // Las SUPER MENCIONES las maneja SuperMentionAlerts (modal + fanfarria):
-        // sin ding ni toast doble aqui.
-        if (event.superMention === true) return;
+        if (superForMe) return;
         const authorId = String(event.authorId ?? '');
         if (authorId === me.id) return; // lo escribi yo
         const mentions = Array.isArray(event.mentions) ? (event.mentions as string[]) : [];

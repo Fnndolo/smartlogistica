@@ -10,9 +10,9 @@ export const TIMEZONE = 'America/Bogota';
 export const PRESETS = [
   { value: 'today', label: 'Hoy' },
   { value: 'yesterday', label: 'Ayer' },
-  { value: 'last7', label: 'Ultimos 7 dias' },
+  { value: 'last7', label: 'Últimos 7 días' },
   { value: 'currentMonth', label: 'Mes actual' },
-  { value: 'last30', label: 'Ultimos 30 dias' },
+  { value: 'last30', label: 'Últimos 30 días' },
   { value: 'custom', label: 'Personalizado' },
 ] as const;
 
@@ -93,6 +93,43 @@ export function resolvePreset(from: string | null, to: string | null): PresetVal
 export function presetLabel(preset: PresetValue | null): string {
   if (!preset) return 'Todas las fechas';
   return PRESETS.find((p) => p.value === preset)?.label ?? 'Todas las fechas';
+}
+
+const MONTHS = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
+
+/**
+ * Un rango propio como se lee: "12 – 30 nov", "28 nov – 4 dic", "3 dic" (un
+ * solo dia) o con año si no es el actual ("28 dic 2025 – 4 ene").
+ */
+export function customRangeLabel(from: string | null, to: string | null): string {
+  return ymdRangeLabel(isoToYmdInColombia(from), isoToYmdInColombia(to));
+}
+
+/** Lo mismo que customRangeLabel, con dias 'YYYY-MM-DD' (hora Colombia). */
+export function ymdRangeLabel(a: string, b: string): string {
+  if (!a || !b) return 'Personalizado';
+  const thisYear = todayYmdInColombia().slice(0, 4);
+  const fmt = (ymd: string, withMonth = true) => {
+    const [y, m, d] = ymd.split('-');
+    if (!withMonth) return String(Number(d));
+    const base = `${Number(d)} ${MONTHS[Number(m) - 1] ?? ''}`;
+    return y === thisYear ? base : `${base} ${y}`;
+  };
+  if (a === b) return fmt(a);
+  // Mismo mes y año: el mes una sola vez ("12 – 30 nov").
+  if (a.slice(0, 7) === b.slice(0, 7)) return `${fmt(a, false)} – ${fmt(b)}`;
+  return `${fmt(a)} – ${fmt(b)}`;
+}
+
+/** Un dia 'YYYY-MM-DD' con su año: "12 nov 2026". */
+export function ymdLabel(ymd: string): string {
+  const [y, m, d] = ymd.split('-');
+  return `${Number(d)} ${MONTHS[Number(m) - 1] ?? ''} ${y}`;
+}
+
+/** Hoy en Colombia como YYYY-MM-DD (para los inputs `date`). */
+export function todayYmdInColombia(): string {
+  return isoToYmdInColombia(new Date().toISOString());
 }
 
 /** Convierte un ISO UTC en YYYY-MM-DD interpretado en hora Colombia (para inputs `date`). */

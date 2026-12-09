@@ -13,7 +13,7 @@ import { cn } from '@/lib/utils';
 import { initialsOf, splitMentions } from '../orders/mention-utils';
 import { OrderDrawer } from '../orders/order-drawer';
 import { useChats } from '../use-chats';
-import { useMentions } from '../use-mentions';
+import { useMentions, warrantyTarget } from '../use-mentions';
 import {
   DayHeading,
   EmptyState,
@@ -125,11 +125,15 @@ function ChatsScreen() {
         <p className="mt-0.5 max-w-[66ch] text-[13px] text-muted-foreground">
           {tab === 'chats'
             ? 'Las conversaciones de pedidos en las que participas, con lo último que se dijo en cada una.'
-            : 'Cada vez que alguien te menciona con @ en la conversación de un pedido, aparece aquí.'}
+            : 'Cada vez que alguien te menciona con @ en la conversación de un pedido o de una garantía, aparece aquí.'}
         </p>
       </header>
 
-      <div role="tablist" aria-label="Vistas del chat" className="mb-3.5 flex gap-1 border-b border-border">
+      <div
+        role="tablist"
+        aria-label="Vistas del chat"
+        className="mb-3.5 flex gap-1 border-b border-border"
+      >
         <TabButton
           label="Bandeja"
           icon={<MessagesSquare className="h-[15px] w-[15px]" />}
@@ -150,7 +154,11 @@ function ChatsScreen() {
         <MentionsList
           members={members}
           opening={opening}
-          onOpen={(orderId, messageId) => void openChat(orderId, messageId, messageId)}
+          onOpen={(it) =>
+            it.source === 'warranty' && it.warrantyId
+              ? router.push(warrantyTarget(it.warrantyId, it.messageId))
+              : void openChat(it.orderId, it.messageId, it.messageId)
+          }
         />
       ) : loading && items.length === 0 ? (
         <ListSkeleton />
