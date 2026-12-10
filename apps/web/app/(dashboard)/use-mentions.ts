@@ -1,41 +1,31 @@
 'use client';
 
-import { useCallback, useEffect } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useEffect } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import type { MentionItem } from '@smartlogistica/shared';
 
 import { api } from '@/lib/api-client';
 
-import { useOrdersStream } from './orders/use-orders-stream';
-import { CHAT_FEED_EVENTS } from './use-chats';
+import { useChatFeedRefresh } from './chat-feed-refresh';
 
 // Dedupe de toasts a nivel de MODULO: el hook se monta en varios sitios
 // (sidebar + top bar movil) y cada mencion debe avisar UNA sola vez.
 let seen: Set<string> | null = null;
 
 /**
- * Menciones a mi + refresco en tiempo real (SSE) + toast cuando llega una nueva.
- * Lo usan la pagina Menciones, el item del sidebar y el icono del top bar movil.
+ * Menciones a mi + refresco en tiempo real (SSE, agrupado por pestaña: ver
+ * chat-feed-refresh) + toast cuando llega una nueva. Lo usan la pagina Chats
+ * (contador de la pestaña Menciones) y la lista de Menciones.
  */
 export function useMentions(): { items: MentionItem[]; unread: number; loading: boolean } {
-  const qc = useQueryClient();
-
   const { data, isLoading } = useQuery({
     queryKey: ['mentions'],
     queryFn: () => api.get<MentionItem[]>('/v1/orders/mentions'),
     staleTime: 10_000,
   });
 
-  useOrdersStream(
-    useCallback(
-      (event?: { kind: string }) => {
-        if (!event || !CHAT_FEED_EVENTS.has(event.kind)) return;
-        qc.invalidateQueries({ queryKey: ['mentions'] });
-      },
-      [qc],
-    ),
-  );
+  useChatFeedRefresh();
 
   useEffect(() => {
     if (!data) return;
