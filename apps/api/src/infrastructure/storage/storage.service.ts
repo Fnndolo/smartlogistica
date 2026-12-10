@@ -10,10 +10,47 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 
 const SIGNED_URL_TTL_S = 3600; // 1h de validez
 const SIGNED_URL_CACHE_MS = (SIGNED_URL_TTL_S - 300) * 1000; // refrescar 5min antes
+const SIGNED_URL_CACHE_MAX = 5_000; // ~1 KB por URL: ~5 MB como mucho
 
-interface CachedUrl {
-  url: string;
-  expiresAt: number;
+/**
+ * URLs firmadas recientes, con tope. Antes era un Map que solo crecia: cada
+ * adjunto que alguien abria quedaba en memoria hasta reiniciar el proceso,
+ * aunque su URL ya hubiera vencido.
+ *
+ * Todas las entradas duran lo mismo y cada escritura va al final del Map, asi
+ * que el orden del Map es el orden de vencimiento: las vencidas estan siempre
+ * al frente. Cada escritura barre ese frente (y lo mas viejo si se pasa del
+ * tope) sin recorrer el resto.
+ */
+export class SignedUrlCache {
+  private readonly entries = new Map<string, { url: string; expiresAt: number }>();
+
+  constructor(
+    private readonly ttlMs: number,
+    private readonly max: number,
+  ) {}
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  get(key: string, now: number): string | undefined {
+    const hit = this.entries.get(key);
+    return hit && hit.expiresAt > now ? hit.url : undefined;
+  }
+
+  set(key: string, url: string, now: number): void {
+    this.entries.delete(key); // re-firmada: pasa al final, como la mas nueva
+    this.entries.set(key, { url, expiresAt: now + this.ttlMs });
+    for (const [k, e] of this.entries) {
+      if (e.expiresAt > now && this.entries.size <= this.max) break;
+      this.entries.delete(k);
+    }
+  }
+
+  delete(key: string): void {
+    this.entries.delete(key);
+  }
 }
 
 /**
@@ -29,7 +66,7 @@ export class StorageService implements OnModuleInit {
   private readonly logger = new Logger(StorageService.name);
   private client!: S3Client;
   private bucket!: string;
-  private readonly urlCache = new Map<string, CachedUrl>();
+  private readonly urlCache = new SignedUrlCache(SIGNED_URL_CACHE_MS, SIGNED_URL_CACHE_MAX);
 
   constructor(private readonly config: ConfigService) {}
 
@@ -94,15 +131,15 @@ export class StorageService implements OnModuleInit {
   async getSignedUrl(key: string): Promise<string> {
     this.assertReady();
     const now = Date.now();
-    const cached = this.urlCache.get(key);
-    if (cached && cached.expiresAt > now) return cached.url;
+    const cached = this.urlCache.get(key, now);
+    if (cached) return cached;
 
     const url = await getSignedUrl(
       this.client,
       new GetObjectCommand({ Bucket: this.bucket, Key: key }),
       { expiresIn: SIGNED_URL_TTL_S },
     );
-    this.urlCache.set(key, { url, expiresAt: now + SIGNED_URL_CACHE_MS });
+    this.urlCache.set(key, url, now);
     return url;
   }
 
