@@ -62,6 +62,7 @@ import type {
 import { useCurrentUser } from '@/components/providers/current-user-provider';
 import { Button } from '@/components/ui/button';
 import { ApiError, api } from '@/lib/api-client';
+import { isSendEnter } from '@/lib/keyboard';
 import { canManageOrders, canModerateChat, canSeeAudit, canUseWhatsapp, isAdmin } from '@/lib/rbac';
 import { cn, titleCaseName } from '@/lib/utils';
 
@@ -2734,7 +2735,8 @@ function ConversacionTab({
                   setMention(null);
                   return;
                 }
-                if (e.key === 'Enter' && !e.shiftKey) {
+                // isSendEnter: no corta un acento o un IME a medio componer (Mac).
+                if (isSendEnter(e)) {
                   // Con el dropdown abierto, Enter elige el primer miembro
                   // (o @todos si es lo unico que matchea).
                   const first = mentionMatches[0];
@@ -3253,7 +3255,7 @@ function MessageBubble({
         onKeyDown={(e) => {
           // Con teclado fisico Enter guarda (Shift+Enter = salto de linea),
           // igual que el composer; en el cel Enter es salto y se toca Guardar.
-          if (e.key === 'Enter' && !e.shiftKey && hoverActions && !e.nativeEvent.isComposing) {
+          if (hoverActions && isSendEnter(e)) {
             e.preventDefault();
             saveEdit();
           }

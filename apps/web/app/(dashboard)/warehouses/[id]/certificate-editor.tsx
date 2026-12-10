@@ -22,6 +22,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { ApiError, api } from '@/lib/api-client';
+import { shortcutLabel, useModKey } from '@/lib/platform';
 
 /**
  * pdf.js se carga SOLO en el navegador y SOLO cuando hace falta.
@@ -75,6 +76,8 @@ export function CertificateEditor({
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
+  // Atajos como se ven en cada sistema (los dos ya funcionaban con ⌘ y Ctrl).
+  const modKey = useModKey();
 
   const [pageW, setPageW] = useState(612);
   const [pageH, setPageH] = useState(792);
@@ -469,7 +472,7 @@ export function CertificateEditor({
               onClick={undo}
               className="px-1.5 py-1 text-muted-foreground hover:text-foreground"
               aria-label="Deshacer"
-              title="Deshacer (Ctrl+Z)"
+              title={`Deshacer (${shortcutLabel(modKey, 'Z')})`}
             >
               <Undo2 className="h-3.5 w-3.5" />
             </button>
@@ -478,7 +481,7 @@ export function CertificateEditor({
               onClick={redo}
               className="border-l border-border px-1.5 py-1 text-muted-foreground hover:text-foreground"
               aria-label="Rehacer"
-              title="Rehacer (Ctrl+Y)"
+              title={`Rehacer (${modKey === '⌘' ? '⇧⌘Z' : 'Ctrl+Y'})`}
             >
               <Redo2 className="h-3.5 w-3.5" />
             </button>
