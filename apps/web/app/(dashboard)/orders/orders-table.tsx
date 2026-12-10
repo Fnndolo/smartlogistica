@@ -3,8 +3,6 @@
 import { Fragment, useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useQueryClient } from '@tanstack/react-query';
-import { format } from 'date-fns/format';
-import { es } from 'date-fns/locale/es';
 import {
   Camera,
   Check,
@@ -40,6 +38,7 @@ import {
 } from '@/components/ui/table';
 import { ApiError, api } from '@/lib/api-client';
 import { canUseWhatsapp } from '@/lib/rbac';
+import { formatColombia } from '@/lib/date-presets';
 import { cn, titleCaseName } from '@/lib/utils';
 
 import { ClaimChip, ClaimSlot, initialsOf } from './claim-chip';
@@ -407,12 +406,10 @@ export function OrdersTable({
                     <TableCell className="whitespace-nowrap text-muted-foreground">
                       <div className="flex flex-col leading-tight">
                         <span className="text-xs">
-                          {format(new Date(dateOf(order, showInvoicedDate)), 'd MMM yyyy', {
-                            locale: es,
-                          })}
+                          {formatColombia(dateOf(order, showInvoicedDate), 'd MMM yyyy')}
                         </span>
                         <span className="font-mono text-[10.5px] text-muted-foreground/70">
-                          {format(new Date(dateOf(order, showInvoicedDate)), 'HH:mm')}
+                          {formatColombia(dateOf(order, showInvoicedDate), 'HH:mm')}
                         </span>
                       </div>
                     </TableCell>
@@ -742,11 +739,7 @@ function PackedBadge({ order }: { order: OrderSummary }) {
   if (!order.packedAt) return null;
   return (
     <span
-      title={`Empacado${order.packedByName ? ` por ${order.packedByName}` : ''} · ${format(
-        new Date(order.packedAt),
-        "d MMM '·' HH:mm",
-        { locale: es },
-      )}`}
+      title={`Empacado${order.packedByName ? ` por ${order.packedByName}` : ''} · ${formatColombia(order.packedAt, "d MMM '·' HH:mm")}`}
       className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-emerald-500/10 px-2 py-[2px] text-[11px] font-bold text-emerald-700 dark:text-emerald-400"
     >
       <Check className="h-3 w-3" />
@@ -857,7 +850,7 @@ function OrderCard({
             </span>
           </span>
           <span className="shrink-0 tabular-nums">
-            {format(new Date(dateOf(order, showInvoicedDate)), "d MMM '·' HH:mm", { locale: es })}
+            {formatColombia(dateOf(order, showInvoicedDate), "d MMM '·' HH:mm")}
           </span>
         </div>
 

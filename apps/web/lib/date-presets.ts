@@ -1,5 +1,6 @@
 import { endOfDay, startOfDay, startOfMonth, subDays } from 'date-fns';
-import { fromZonedTime, toZonedTime } from 'date-fns-tz';
+import { formatInTimeZone, fromZonedTime, toZonedTime } from 'date-fns-tz';
+import { es } from 'date-fns/locale/es';
 
 /**
  * SmartLogistica opera 100% en zona Colombia (sin DST). Todos los filtros de
@@ -103,4 +104,15 @@ export function isoToYmdInColombia(iso: string | null): string {
   const m = String(zoned.getMonth() + 1).padStart(2, '0');
   const d = String(zoned.getDate()).padStart(2, '0');
   return `${y}-${m}-${d}`;
+}
+
+/**
+ * Fecha/hora en hora Colombia, con el MISMO resultado en el servidor y en el
+ * navegador. `format()` de date-fns usa la zona de quien lo ejecuta: el
+ * servidor de produccion corre en UTC y el navegador en Colombia, asi que una
+ * tabla pintada en el servidor mostraba otra hora que la del navegador y React
+ * descartaba el HTML y rehacia la pagina entera (error #418 de hidratacion).
+ */
+export function formatColombia(date: Date | string, pattern: string): string {
+  return formatInTimeZone(date, TIMEZONE, pattern, { locale: es });
 }
