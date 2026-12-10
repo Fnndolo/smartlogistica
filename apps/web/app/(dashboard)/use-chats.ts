@@ -7,6 +7,9 @@ import { api } from '@/lib/api-client';
 
 import { useChatFeedRefresh } from './chat-feed-refresh';
 
+// Se mudo a chat-feed-refresh; se re-exporta para quien aun lo importe de aqui.
+export { CHAT_FEED_EVENTS } from './chat-feed-refresh';
+
 /**
  * La BANDEJA del chat interno + refresco en vivo (SSE, agrupado por pestaña:
  * ver chat-feed-refresh).
