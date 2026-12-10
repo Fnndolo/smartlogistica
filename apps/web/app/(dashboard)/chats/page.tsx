@@ -11,7 +11,7 @@ import { ApiError, api } from '@/lib/api-client';
 import { cn } from '@/lib/utils';
 
 import { initialsOf, splitMentions } from '../orders/mention-utils';
-import { OrderDrawer } from '../orders/order-drawer';
+import { OrderDrawer } from '../orders/order-drawer-shell';
 import { useChats } from '../use-chats';
 import { useMentions } from '../use-mentions';
 import {
