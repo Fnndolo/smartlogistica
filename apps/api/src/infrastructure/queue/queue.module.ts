@@ -10,6 +10,8 @@ export const QUEUE_SHIPPING_REFRESH = 'shipping-refresh';
 export const QUEUE_WA_UPSELL = 'wa-upsell';
 /** Guias de ADDI: sincronizar numeros de guia + cambiar remitente por sede. */
 export const QUEUE_ADDI_LBA = 'addi-lba';
+/** Espejo de Alegra para garantias: indice IMEI -> compra + proveedores. */
+export const QUEUE_ALEGRA_MIRROR = 'alegra-mirror';
 
 @Global()
 @Module({
@@ -45,6 +47,7 @@ export const QUEUE_ADDI_LBA = 'addi-lba';
       { name: QUEUE_SHIPPING_REFRESH },
       { name: QUEUE_WA_UPSELL },
       { name: QUEUE_ADDI_LBA },
+      { name: QUEUE_ALEGRA_MIRROR },
     ),
   ],
   exports: [BullModule],
