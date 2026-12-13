@@ -98,7 +98,11 @@ export function ChatNotifications() {
     const clear = () => {
       if (document.visibilityState !== 'visible') return;
       void navigator.serviceWorker.getRegistration().then(async (reg) => {
-        const shown = await reg?.getNotifications();
+        // WebKit (el motor de Safari) no siempre trae getNotifications: sin
+        // esta guarda, cada foco de la pestaña tiraba un error. Sin la funcion
+        // no hay notificaciones que limpiar.
+        if (typeof reg?.getNotifications !== 'function') return;
+        const shown = await reg.getNotifications();
         shown?.forEach((n) => {
           if (n.tag?.startsWith('smartlog-order-') || n.tag === 'smartlog-chat') n.close();
         });

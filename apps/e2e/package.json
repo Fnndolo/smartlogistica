@@ -1,0 +1,21 @@
+{
+  "name": "@smartlogistica/e2e",
+  "version": "0.0.1",
+  "private": true,
+  "license": "UNLICENSED",
+  "type": "module",
+  "scripts": {
+    "e2e": "playwright test",
+    "e2e:navegadores": "playwright install chromium firefox webkit",
+    "e2e:reporte": "playwright show-report",
+    "mock-api": "node mock-api/server.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.2",
+    "@smartlogistica/shared": "workspace:*",
+    "@smartlogistica/tsconfig": "workspace:*",
+    "@types/node": "^22.10.2",
+    "typescript": "^5.7.2"
+  }
+}

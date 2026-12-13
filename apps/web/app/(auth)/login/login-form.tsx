@@ -24,7 +24,10 @@ export function LoginForm({ searchParamsPromise }: { searchParamsPromise: Promis
     formState: { errors },
   } = useForm<LoginInput>({
     resolver: zodResolver(loginSchema),
-    defaultValues: { email: '', password: '' },
+    // SIN defaultValues a proposito: con ellos, al arrancar el formulario se
+    // escribia '' encima de los campos y se perdia lo que ya tenian (el correo
+    // escrito con la red lenta, antes de que cargara el JS, o el autocompletado
+    // del navegador). Sin ellos, el formulario toma lo que ya esta escrito.
   });
 
   const onSubmit = handleSubmit(async (values) => {
@@ -42,7 +45,11 @@ export function LoginForm({ searchParamsPromise }: { searchParamsPromise: Promis
   });
 
   return (
-    <form onSubmit={onSubmit} className="space-y-4" noValidate>
+    // method="post": si se pulsa antes de que cargue el JS, el navegador envia
+    // el formulario por su cuenta. Sin method lo hacia por GET y dejaba el
+    // correo y la CONTRASEÑA en la URL (historial, registros del servidor). Con
+    // POST la pagina solo se recarga y se puede volver a intentar.
+    <form method="post" onSubmit={onSubmit} className="space-y-4" noValidate>
       <div className="space-y-1.5">
         <Label htmlFor="email">Correo electronico</Label>
         <Input

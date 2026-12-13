@@ -36,7 +36,8 @@ export function SignupForm() {
     formState: { errors },
   } = useForm<SignupInput>({
     resolver: zodResolver(signupSchema),
-    defaultValues: { email: '', password: '', workspaceName: '', workspaceSlug: '' },
+    // Sin defaultValues: asi no se borra lo escrito antes de que cargue el JS
+    // (ver login-form.tsx).
   });
 
   const workspaceName = watch('workspaceName');
@@ -66,7 +67,9 @@ export function SignupForm() {
   });
 
   return (
-    <form onSubmit={onSubmit} className="space-y-4" noValidate>
+    // method="post": sin el, un envio antes de que cargue el JS dejaba la
+    // contraseña en la URL (ver login-form.tsx).
+    <form method="post" onSubmit={onSubmit} className="space-y-4" noValidate>
       <div className="space-y-1.5">
         <Label htmlFor="workspaceName">Nombre del workspace</Label>
         <Input
