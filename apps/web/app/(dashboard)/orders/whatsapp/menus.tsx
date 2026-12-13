@@ -375,7 +375,10 @@ export function HoverActions({
 }
 
 /** Ancla del menu en el PUNTO del click derecho (relativo al contenedor). */
-export function anchorAtPoint(e: React.MouseEvent, el: HTMLElement | null): MsgMenuAnchor | null {
+export function anchorAtPoint(
+  e: { clientX: number; clientY: number },
+  el: HTMLElement | null,
+): MsgMenuAnchor | null {
   if (!el) return null;
   const rect = el.getBoundingClientRect();
   const below = window.innerHeight - e.clientY;

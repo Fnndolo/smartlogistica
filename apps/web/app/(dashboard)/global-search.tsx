@@ -9,6 +9,7 @@ import type { OrderSearchResult } from '@smartlogistica/shared';
 
 import { Badge } from '@/components/ui/badge';
 import { api } from '@/lib/api-client';
+import { shortcutLabel, useModKey } from '@/lib/platform';
 import { cn } from '@/lib/utils';
 
 import { orderTarget } from './use-mentions';
@@ -33,6 +34,8 @@ const STAGE_META: Record<
 export function GlobalSearch({ variant }: { variant: 'sidebar' | 'icon' }) {
   const router = useRouter();
   const [open, setOpen] = useState(false);
+  // ⌘K en Mac, Ctrl+K en Windows (el atajo ya aceptaba las dos teclas).
+  const searchShortcut = shortcutLabel(useModKey(), 'K');
   const [q, setQ] = useState('');
   const [debounced, setDebounced] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
@@ -184,7 +187,7 @@ export function GlobalSearch({ variant }: { variant: 'sidebar' | 'icon' }) {
       >
         <Search className="h-3.5 w-3.5 shrink-0" />
         <span className="flex-1 text-left text-xs">Buscar pedidos...</span>
-        <kbd className="rounded-[5px] border border-b-2 border-border bg-card px-1.5 py-0.5 font-mono text-[10px]">⌘K</kbd>
+        <kbd className="rounded-[5px] border border-b-2 border-border bg-card px-1.5 py-0.5 font-mono text-[10px]">{searchShortcut}</kbd>
       </button>
       {modal}
     </>

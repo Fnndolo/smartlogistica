@@ -4,6 +4,7 @@ import { useRef, useState, type CSSProperties } from 'react';
 import { Download, Star, Trash2 } from 'lucide-react';
 import type { WaMessage } from '@smartlogistica/shared';
 
+import { useLongPress } from '@/lib/use-long-press';
 import { cn } from '@/lib/utils';
 
 import { WaAudio } from './audio';
@@ -20,6 +21,16 @@ import {
 import { renderBodyWithPhones } from './phone-links';
 
 /* ============================== Burbujas ============================== */
+
+/**
+ * Con el dedo (celular o tablet) la burbuja se mantiene presionada para abrir
+ * su menu: sin esto el navegador seleccionaria texto o abriria su propio menu
+ * (iPhone/iPad) encima del nuestro. Se decide por el tipo de puntero y no por
+ * el ancho, para que un iPad se comporte como celular; con mouse o trackpad
+ * se selecciona texto como siempre.
+ */
+const TOUCH_BUBBLE =
+  'touch-manipulation [@media(pointer:coarse)]:select-none [@media(pointer:coarse)]:[-webkit-touch-callout:none]';
 
 export function WaBubble({
   message: m,
@@ -59,6 +70,13 @@ export function WaBubble({
     m.buttons.length === 0 &&
     !m.replyTo;
   const sticker = m.kind === 'sticker';
+  // Celular: mantener presionado abre el mismo menu que el clic derecho
+  // (en iPhone no hay `contextmenu`; sin esto no habia como responder,
+  // copiar, reenviar ni reaccionar).
+  const bubbleLongPress = useLongPress(
+    (point) => setMenuOpen(anchorAtPoint(point, bubbleRef.current)),
+    !inert,
+  );
 
   return (
     <>
@@ -117,7 +135,12 @@ export function WaBubble({
               e.preventDefault();
               setMenuOpen(anchorAtPoint(e, bubbleRef.current));
             }}
-            className={cn('group relative max-w-[85%] md:max-w-[65%]', pending && 'opacity-90')}
+            {...bubbleLongPress}
+            className={cn(
+              'group relative max-w-[85%] md:max-w-[65%]',
+              TOUCH_BUBBLE,
+              pending && 'opacity-90',
+            )}
           >
             {!grouped && !inert ? <Tail mine={mine} /> : null}
             {!inert ? (
@@ -264,6 +287,10 @@ function BareMessage({
   containerRef: React.RefObject<HTMLDivElement | null>;
 }) {
   const [reactOpen, setReactOpen] = useState(false);
+  const longPress = useLongPress(
+    (point) => onMenuChange(anchorAtPoint(point, containerRef.current)),
+    !inert,
+  );
   return (
     <div
       ref={containerRef}
@@ -272,8 +299,10 @@ function BareMessage({
         e.preventDefault();
         onMenuChange(anchorAtPoint(e, containerRef.current));
       }}
+      {...longPress}
       className={cn(
         'group relative flex max-w-[85%] flex-col md:max-w-[65%]',
+        TOUCH_BUBBLE,
         mine ? 'items-end' : 'items-start',
         inert && 'rounded-xl p-1 ring-2 ring-red-400/60',
       )}
