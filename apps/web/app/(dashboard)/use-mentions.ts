@@ -8,22 +8,23 @@ import type { MentionItem } from '@smartlogistica/shared';
 import { useCurrentUser } from '@/components/providers/current-user-provider';
 import { api } from '@/lib/api-client';
 
-import { useOrdersStream } from './orders/use-orders-stream';
-import { CHAT_FEED_EVENTS } from './use-chats';
+import { useChatFeedRefresh } from './chat-feed-refresh';
+import { type RealtimeEvent, useOrdersStream } from './orders/use-orders-stream';
 
 // Dedupe de toasts a nivel de MODULO: el hook se monta en varios sitios
 // (sidebar + top bar movil) y cada mencion debe avisar UNA sola vez.
 let seen: Set<string> | null = null;
 
 /**
- * Menciones a mi (pedidos + garantias) + refresco en tiempo real (SSE) +
- * toast cuando llega una nueva. Lo usan la pagina Menciones, el item del
- * sidebar y el icono del top bar movil.
+ * Menciones a mi (pedidos + garantias) + refresco en tiempo real (SSE, una
+ * conexion por pestaña) + toast cuando llega una nueva. Lo usan la pagina
+ * Menciones, el item del sidebar y el icono del top bar movil.
  *
  * Las de GARANTIAS van en su propia consulta y solo se recargan cuando el
  * mensaje nuevo me toca (el evento trae `feedUserIds`): asi un mensaje de una
  * garantia no pone a recargar a todas las pestañas abiertas (ver el incidente
- * de carga de la base).
+ * de carga de la base). Las de PEDIDOS se recargan junto con las bandejas de
+ * Chats, agrupadas por pestaña (ver chat-feed-refresh).
  */
 export function useMentions(): { items: MentionItem[]; unread: number; loading: boolean } {
   const qc = useQueryClient();
@@ -43,15 +44,12 @@ export function useMentions(): { items: MentionItem[]; unread: number; loading: 
     staleTime: 10_000,
   });
 
+  useChatFeedRefresh();
+
   useOrdersStream(
     useCallback(
-      (event?: { kind: string; feedUserIds?: unknown }) => {
-        if (!event) return;
-        if (CHAT_FEED_EVENTS.has(event.kind)) {
-          qc.invalidateQueries({ queryKey: ['mentions'] });
-          return;
-        }
-        if (event.kind === 'warranty.message') {
+      (event?: RealtimeEvent) => {
+        if (event?.kind === 'warranty.message') {
           const ids = Array.isArray(event.feedUserIds) ? event.feedUserIds.map(String) : [];
           if (myId && ids.includes(myId)) {
             qc.invalidateQueries({ queryKey: ['warranty-mentions'] });
