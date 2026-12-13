@@ -32,7 +32,7 @@ import { canTransferOrders } from '@/lib/rbac';
 import { cn, replaceUrlParams } from '@/lib/utils';
 
 import { OrdersTable } from './orders-table';
-import { OrderDrawer } from './order-drawer';
+import { OrderDrawer } from './order-drawer-shell';
 import { EmptyState } from './empty-state';
 import { DateRangeFilter } from './date-range-filter';
 import { MountOrderDialog } from './mount-order-dialog';
