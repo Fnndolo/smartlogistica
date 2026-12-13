@@ -17,6 +17,17 @@ import {
  */
 export const ALEGRA_MAX_LIMIT = 30;
 
+/**
+ * Cupo que le queda a la empresa en el minuto (Alegra: 150 peticiones/min por
+ * empresa, cabecera x-rate-limit-remaining). null si no vino.
+ */
+export function rateRemaining(headers: unknown): number | null {
+  const raw = (headers as Record<string, unknown> | undefined)?.['x-rate-limit-remaining'];
+  if (raw === undefined || raw === null || raw === '') return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
 export interface AlegraCredentialsRaw {
   email: string;
   token: string;
@@ -122,6 +133,70 @@ export class AlegraClient {
     return res.data;
   }
 
+  /**
+   * Facturas de compra por ID, las mas nuevas primero, CON sus lineas (el
+   * listado ya trae purchases.items: no hace falta pedir el detalle). Por id y
+   * no por fecha: una compra registrada hoy con fecha de la semana pasada tiene
+   * id nuevo, asi "lo nuevo" es simplemente lo que pasa del ultimo id visto.
+   */
+  async listBillsById(
+    http: AxiosInstance,
+    start: number,
+    timeoutMs?: number,
+  ): Promise<{ bills: AlegraBillDetail[]; rateRemaining: number | null }> {
+    const res = await http.get('/bills', {
+      params: { start, limit: ALEGRA_MAX_LIMIT, order_field: 'id', order_direction: 'DESC' },
+      ...(timeoutMs ? { timeout: timeoutMs } : {}),
+    });
+    return {
+      bills: Array.isArray(res.data) ? res.data : (res.data?.data ?? []),
+      rateRemaining: rateRemaining(res.headers),
+    };
+  }
+
+  /** Proveedores de la empresa (contactos tipo provider), todas las paginas. */
+  async listProviders(http: AxiosInstance): Promise<Array<{ id: number | string; name?: string }>> {
+    return this.listAll(http, '/contacts', { type: 'provider' });
+  }
+
+  /**
+   * Contactos con esa identificacion (cedula, o NIT sin digito de verificacion).
+   * Alegra la filtra exacta (comprobado: devuelve solo ese contacto).
+   */
+  async findContactsByIdentification(
+    http: AxiosInstance,
+    identification: string,
+    timeoutMs?: number,
+  ): Promise<Array<Record<string, unknown>>> {
+    const res = await http.get('/contacts', {
+      params: { identification, limit: 5 },
+      ...(timeoutMs ? { timeout: timeoutMs } : {}),
+    });
+    return Array.isArray(res.data) ? res.data : (res.data?.data ?? []);
+  }
+
+  /**
+   * Facturas de venta de UN cliente por su identificacion, las mas nuevas
+   * primero. `client_identification` si filtra (comprobado en las 4 empresas;
+   * `client` a secas lo ignora y devuelve las de todos).
+   */
+  async listInvoicesByClientIdentification(
+    http: AxiosInstance,
+    identification: string,
+    timeoutMs?: number,
+  ): Promise<AlegraInvoiceListRow[]> {
+    const res = await http.get('/invoices', {
+      params: {
+        client_identification: identification,
+        limit: ALEGRA_MAX_LIMIT,
+        order_field: 'date',
+        order_direction: 'DESC',
+      },
+      ...(timeoutMs ? { timeout: timeoutMs } : {}),
+    });
+    return Array.isArray(res.data) ? res.data : (res.data?.data ?? []);
+  }
+
   // === Items / contactos / cuentas / facturas de venta (para facturar) ===
 
   /**
@@ -173,11 +248,12 @@ export class AlegraClient {
   private async listAll<T extends { id: number | string }>(
     http: AxiosInstance,
     path: string,
+    extraParams: Record<string, string> = {},
   ): Promise<T[]> {
     const byId = new Map<string, T>();
     for (let page = 0; page < 20; page++) {
       const res = await http.get(path, {
-        params: { start: page * ALEGRA_MAX_LIMIT, limit: ALEGRA_MAX_LIMIT },
+        params: { ...extraParams, start: page * ALEGRA_MAX_LIMIT, limit: ALEGRA_MAX_LIMIT },
       });
       const rows: T[] = Array.isArray(res.data) ? res.data : (res.data?.data ?? []);
       const before = byId.size;
@@ -385,6 +461,23 @@ export interface AlegraInvoiceSummary extends AlegraInvoiceResult {
   date?: string;
   client?: { id?: number | string; name?: string } | null;
   items?: Array<{ id?: number | string; description?: string | null }> | null;
+}
+
+/** Factura del listado con lo que usan las GARANTIAS (productos e IMEI por linea). */
+export interface AlegraInvoiceListRow extends AlegraInvoiceResult {
+  date?: string;
+  client?: {
+    id?: number | string;
+    name?: string;
+    identification?: string;
+    address?: { address?: string | null; city?: string | null } | null;
+  } | null;
+  items?: Array<{
+    id?: number | string;
+    name?: string | null;
+    description?: string | null;
+    quantity?: number | string | null;
+  }> | null;
 }
 
 export interface AlegraContactPayload {

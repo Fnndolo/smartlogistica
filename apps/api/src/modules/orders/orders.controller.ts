@@ -79,6 +79,7 @@ import {
 } from '@smartlogistica/shared';
 
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
+import { parseIdList } from '../../common/parse-id-list';
 import { SkipTenantContext } from '../../common/decorators/skip-tenant-context.decorator';
 import { ZodValidationPipe } from '../../common/pipes/zod-validation.pipe';
 import type { AuthContext } from '../../common/types/authenticated-request';
@@ -98,19 +99,6 @@ interface UploadedFile {
   buffer: Buffer;
   mimetype: string;
   originalname?: string;
-}
-
-/** `["id1","id2"]` (campo de un multipart) -> lista de ids; basura -> vacia. */
-function parseIdList(raw: string | undefined): string[] {
-  if (typeof raw !== 'string' || !raw) return [];
-  try {
-    const v: unknown = JSON.parse(raw);
-    return Array.isArray(v)
-      ? v.filter((x): x is string => typeof x === 'string' && x.length <= 60).slice(0, 20)
-      : [];
-  } catch {
-    return [];
-  }
 }
 
 /** Tope de subida para adjuntos normales (videos incluidos). */
@@ -517,6 +505,7 @@ export class OrdersController {
     @Body('caption') caption: string | undefined,
     @Body('mentions') mentions: string | undefined,
     @Body('mentionAll') mentionAll: string | undefined,
+    @Body('superMentions') superMentions: string | undefined,
     @Body('replyToId') replyToId: string | undefined,
     @CurrentUser() user: AuthContext,
   ): Promise<OrderMessage> {
@@ -530,6 +519,7 @@ export class OrdersController {
         // Multipart solo trae texto: las menciones viajan como JSON.
         mentions: parseIdList(mentions),
         mentionAll: mentionAll === 'true',
+        superMentions: parseIdList(superMentions),
         replyToId: typeof replyToId === 'string' && replyToId ? replyToId.slice(0, 60) : undefined,
       },
     );

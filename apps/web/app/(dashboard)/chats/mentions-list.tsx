@@ -36,7 +36,8 @@ export function MentionsList({
   members: MemberSummary[];
   /** messageId que se esta abriendo (la fila lo dice en vez de quedarse muda). */
   opening: string | null;
-  onOpen: (orderId: string, messageId: string) => void;
+  /** Abre la conversacion (de un pedido o de una garantia) en ese mensaje. */
+  onOpen: (item: MentionItem) => void;
 }) {
   const { items, loading } = useMentions();
   const [filter, setFilter] = useState<Filter>('all');
@@ -52,7 +53,7 @@ export function MentionsList({
       <EmptyState
         icon={<AtSign className="h-5 w-5" />}
         title="Sin menciones todavía"
-        hint="Cuando te mencionen con @ en la conversación de un pedido, lo verás aquí."
+        hint="Cuando te mencionen con @ en la conversación de un pedido o de una garantía, lo verás aquí."
       />
     );
   }
@@ -92,7 +93,7 @@ export function MentionsList({
                   members={members}
                   authorName={nameOf(it.author)}
                   opening={opening === it.messageId}
-                  onOpen={() => onOpen(it.orderId, it.messageId)}
+                  onOpen={() => onOpen(it)}
                 />
               ))}
             </div>
@@ -148,10 +149,11 @@ function MentionRow({
               item.unread ? 'text-accent-ink' : 'text-hint',
             )}
           >
-            {item.warehouseName ?? 'Pedidos generales'}
+            {item.source === 'warranty' ? 'Garantías' : (item.warehouseName ?? 'Pedidos generales')}
           </span>
           <span className="min-w-0 truncate text-[12.5px] text-muted-foreground">
-            {item.externalId} · {item.customerName}
+            {item.source === 'warranty' ? `Garantía ${item.externalId}` : item.externalId} ·{' '}
+            {item.customerName}
           </span>
           <span className="ml-auto shrink-0 whitespace-nowrap text-[11px] text-hint">
             {whenLabel(new Date(item.createdAt))}
@@ -164,6 +166,13 @@ function MentionRow({
             p.kind === 'mention' ? (
               <span key={i} className="rounded-[5px] bg-wash px-1 font-bold text-accent-ink">
                 {p.value}
+              </span>
+            ) : p.kind === 'super' ? (
+              <span
+                key={i}
+                className="rounded-[5px] bg-amber-500/15 px-1 font-bold text-amber-700 dark:text-amber-400"
+              >
+                📢 {p.value}
               </span>
             ) : (
               <span key={i}>{p.value}</span>

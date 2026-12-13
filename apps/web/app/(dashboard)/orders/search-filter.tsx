@@ -14,7 +14,16 @@ const DEBOUNCE_MS = 350;
  * (?q=) para que sea compartible y persista al recargar; se escribe con debounce
  * para no disparar un fetch por tecla.
  */
-export function SearchFilter() {
+export function SearchFilter({
+  placeholder = 'Buscar por cliente, N.º, producto...',
+  label = 'Buscar pedidos',
+  wide = false,
+}: {
+  placeholder?: string;
+  label?: string;
+  /** Campo mas ancho (Garantias: la busqueda mira muchos campos). */
+  wide?: boolean;
+} = {}) {
   const pathname = usePathname();
   const searchParams = useSearchParams();
   const urlValue = searchParams.get('q') ?? '';
@@ -70,9 +79,12 @@ export function SearchFilter() {
       <input
         value={value}
         onChange={(e) => onChange(e.target.value)}
-        placeholder="Buscar por cliente, N.º, producto..."
-        className="w-full min-w-0 bg-transparent text-xs outline-none placeholder:text-muted-foreground/70 sm:w-64"
-        aria-label="Buscar pedidos"
+        placeholder={placeholder}
+        className={cn(
+          'w-full min-w-0 bg-transparent text-xs outline-none placeholder:text-muted-foreground/70',
+          wide ? 'sm:w-80' : 'sm:w-64',
+        )}
+        aria-label={label}
       />
       {value ? (
         <button

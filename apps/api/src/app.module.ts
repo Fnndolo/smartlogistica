@@ -6,6 +6,7 @@ import { LoggerModule } from 'nestjs-pino';
 
 import { SessionGuard } from './common/guards/session.guard';
 import { TenantInterceptor } from './common/interceptors/tenant.interceptor';
+import { httpLogSerializers } from './common/logging/http-log-serializers';
 import { CryptoModule } from './infrastructure/crypto/crypto.module';
 import { PrismaModule } from './infrastructure/prisma/prisma.module';
 import { QueueModule } from './infrastructure/queue/queue.module';
@@ -24,6 +25,7 @@ import { HealthModule } from './modules/health/health.module';
 import { OrdersModule } from './modules/orders/orders.module';
 import { TenantsModule } from './modules/tenants/tenants.module';
 import { WarehousesModule } from './modules/warehouses/warehouses.module';
+import { WarrantiesModule } from './modules/warranties/warranties.module';
 import { WebhooksModule } from './modules/webhooks/webhooks.module';
 import { WhatsappModule } from './modules/whatsapp/whatsapp.module';
 
@@ -41,6 +43,10 @@ import { WhatsappModule } from './modules/whatsapp/whatsapp.module';
           process.env.NODE_ENV === 'production'
             ? undefined
             : { target: 'pino-pretty', options: { colorize: true, singleLine: true } },
+        // Sin cabeceras en "request completed": solo metodo, ruta y estado.
+        serializers: httpLogSerializers,
+        // Se mantiene aunque ya no salgan cabeceras: cubre cualquier otro log
+        // que llegue a incluir una peticion o una credencial.
         redact: {
           paths: [
             'req.headers.authorization',
@@ -92,6 +98,7 @@ import { WhatsappModule } from './modules/whatsapp/whatsapp.module';
     AiModule,
     WebhooksModule,
     WhatsappModule,
+    WarrantiesModule,
   ],
   providers: [
     { provide: APP_GUARD, useClass: ThrottlerGuard },
