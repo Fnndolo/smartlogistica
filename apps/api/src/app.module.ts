@@ -14,6 +14,7 @@ import { PushModule } from './infrastructure/push/push.module';
 import { RealtimeModule } from './infrastructure/realtime/realtime.module';
 import { StorageModule } from './infrastructure/storage/storage.module';
 import { CatalogModule } from './infrastructure/catalog/catalog.module';
+import { DiagnosticsModule } from './infrastructure/diagnostics/diagnostics.module';
 import { AiModule } from './modules/ai/ai.module';
 import { AlegraModule } from './modules/marketplaces/alegra/alegra.module';
 import { AuditModule } from './modules/audit/audit.module';
@@ -85,6 +86,7 @@ import { WhatsappModule } from './modules/whatsapp/whatsapp.module';
     PushModule,
     StorageModule,
     CatalogModule,
+    DiagnosticsModule,
     AuditModule,
     HealthModule,
     TenantsModule,

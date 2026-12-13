@@ -117,6 +117,11 @@ export class RealtimeService implements OnModuleInit, OnModuleDestroy {
     return () => this.emitter.off(ALL_TENANTS, handler);
   }
 
+  /** Listeners registrados (uno por conexion en vivo, mas las caches del server). */
+  listenerCount(): number {
+    return this.emitter.eventNames().reduce((n, e) => n + this.emitter.listenerCount(e), 0);
+  }
+
   private channel(tenantId: string): string {
     return `${CHANNEL_PREFIX}${tenantId}${CHANNEL_SUFFIX}`;
   }
