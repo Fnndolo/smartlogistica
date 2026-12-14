@@ -5,6 +5,7 @@ import { usePathname, useSearchParams } from 'next/navigation';
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Clock,
@@ -44,7 +45,7 @@ import {
   hasWarrantyFilters,
 } from './warranty-filters';
 import { WarrantyFormDialog } from './warranty-form';
-import { AgeChip, WarrantyStatusBadge, formatDay, radicado } from './warranty-ui';
+import { WarrantyStatusBadge, formatDay, radicado } from './warranty-ui';
 
 const PAGE_SIZE = 50;
 
@@ -101,13 +102,15 @@ const URL_TO_API: [string, string][] = [
   ['proveedor', 'supplier'],
   ['marca', 'brand'],
   ['cierre', 'resolution'],
+  ['dir', 'dir'],
 ];
 
 /**
  * GARANTIAS: la hoja de calculo hecha vista. Arriba el pulso, luego la
  * busqueda (mira todos los campos) y los filtros con el diseño de Pedidos
  * (estado, fecha de recepcion, responsable, tienda, proveedor, marca, motivo
- * de cierre), y la lista: las abiertas de la mas vieja a la mas nueva.
+ * de cierre), y la lista por fecha de recepcion: por defecto la mas reciente
+ * arriba; la columna Fecha la invierte (?dir=asc).
  */
 export function WarrantiesClient() {
   const pathname = usePathname();
@@ -120,6 +123,8 @@ export function WarrantiesClient() {
   const [creating, setCreating] = useState(false);
   const filtered = hasWarrantyFilters(new URLSearchParams(searchParams.toString()));
   const statusValues = searchParams.getAll('estado');
+  // Orden por fecha de recepcion: la mas reciente arriba salvo ?dir=asc.
+  const dir: 'asc' | 'desc' = searchParams.get('dir') === 'asc' ? 'asc' : 'desc';
   // "Motivo de cierre" solo tiene sentido si se estan viendo cerradas.
   const seesClosed = statusValues.some(
     (v) => v === 'cerrada' || v === 'closed' || v === WARRANTY_STATUS_FILTER_ALL || v === 'all',
@@ -135,6 +140,11 @@ export function WarrantiesClient() {
       replaceUrlParams(pathname, params);
     },
     [pathname, searchParams],
+  );
+  // Invertir el orden vuelve a la pagina 1 (la 3 de otro orden no es nada).
+  const toggleDir = useCallback(
+    () => setParams({ dir: dir === 'desc' ? 'asc' : null, page: null }),
+    [dir, setParams],
   );
 
   const apiQuery = useMemo(() => {
@@ -328,35 +338,19 @@ export function WarrantiesClient() {
           <EmptyState filtered={filtered} onCreate={() => setCreating(true)} />
         ) : (
           <>
-            <div className="shadow-card hidden overflow-hidden rounded-xl border border-border bg-card md:block">
-              <table className="w-full text-left">
-                <thead className="border-b border-border bg-muted/30 text-[10.5px] font-semibold uppercase tracking-wider text-muted-foreground">
-                  <tr>
-                    <th className="px-4 py-2.5">Radicado</th>
-                    <th className="px-3 py-2.5">Cliente</th>
-                    <th className="px-3 py-2.5">Equipo</th>
-                    <th className="px-3 py-2.5">Motivo</th>
-                    <th className="px-3 py-2.5">Tienda</th>
-                    <th className="px-3 py-2.5">Proveedor</th>
-                    <th className="px-3 py-2.5">Estado</th>
-                    <th className="px-4 py-2.5 text-right">Días</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {items.map((w) => (
-                    <Row
-                      key={w.id}
-                      w={w}
-                      meId={me?.id ?? ''}
-                      onOpen={() => setParams({ g: w.id })}
-                    />
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            <WarrantyTable
+              items={items}
+              meId={me?.id ?? ''}
+              dir={dir}
+              onToggleDir={toggleDir}
+              onOpen={(id) => setParams({ g: id })}
+            />
             <div className="space-y-2 md:hidden">
+              <div className="flex justify-end">
+                <DateSortButton dir={dir} onToggle={toggleDir} verbose />
+              </div>
               {items.map((w) => (
-                <Card key={w.id} w={w} onOpen={() => setParams({ g: w.id })} />
+                <Card key={w.id} w={w} meId={me?.id ?? ''} onOpen={() => setParams({ g: w.id })} />
               ))}
             </div>
           </>
@@ -418,6 +412,64 @@ export function WarrantiesClient() {
   );
 }
 
+/**
+ * La tabla de escritorio. Anchos FIJOS por columna (table-fixed + colgroup):
+ * Motivo, el texto largo, se queda con lo que sobra. Por debajo de ~1180 px
+ * (portatiles de 1440 o menos) desliza DENTRO de su tarjeta en vez de aplastar
+ * Motivo o cortar el estado, como la tabla de la sede.
+ */
+function WarrantyTable({
+  items,
+  meId,
+  dir,
+  onToggleDir,
+  onOpen,
+}: {
+  items: WarrantySummary[];
+  meId: string;
+  dir: 'asc' | 'desc';
+  onToggleDir: () => void;
+  onOpen: (id: string) => void;
+}) {
+  return (
+    <div className="shadow-card hidden overflow-x-auto rounded-xl border border-border bg-card md:block">
+      <table className="w-full min-w-[1180px] table-fixed text-left">
+        <colgroup>
+          <col className="w-[80px]" />
+          <col className="w-[100px]" />
+          <col className="w-[168px]" />
+          <col className="w-[176px]" />
+          <col />
+          <col className="w-[96px]" />
+          <col className="w-[120px]" />
+          <col className="w-[124px]" />
+          <col className="w-[200px]" />
+        </colgroup>
+        <thead className="border-b border-border bg-muted/30 text-[10.5px] font-semibold uppercase tracking-wider text-muted-foreground">
+          <tr>
+            <th className="px-4 py-2.5">Radicado</th>
+            <th className="px-3 py-2.5" aria-sort={dir === 'asc' ? 'ascending' : 'descending'}>
+              <DateSortButton dir={dir} onToggle={onToggleDir} />
+            </th>
+            <th className="px-3 py-2.5">Cliente</th>
+            <th className="px-3 py-2.5">Equipo</th>
+            <th className="px-3 py-2.5">Motivo</th>
+            <th className="px-3 py-2.5">Tienda</th>
+            <th className="px-3 py-2.5">Proveedor</th>
+            <th className="px-3 py-2.5">Responsable</th>
+            <th className="px-3 py-2.5">Estado</th>
+          </tr>
+        </thead>
+        <tbody>
+          {items.map((w) => (
+            <Row key={w.id} w={w} meId={meId} onOpen={() => onOpen(w.id)} />
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 function Row({ w, meId, onOpen }: { w: WarrantySummary; meId: string; onOpen: () => void }) {
   return (
     <tr
@@ -428,15 +480,15 @@ function Row({ w, meId, onOpen }: { w: WarrantySummary; meId: string; onOpen: ()
         <span className="font-mono text-[12px] font-semibold text-accent-ink">
           {radicado(w.number)}
         </span>
-        <p className="mt-0.5 text-[11px] text-muted-foreground">
-          {formatDay(w.receivedAt, 'auto')}
-        </p>
       </td>
-      <td className="max-w-[200px] px-3 py-3 align-top">
+      <td className="whitespace-nowrap px-3 py-3 align-top text-[12.5px] tabular-nums text-muted-foreground">
+        {formatDay(w.receivedAt)}
+      </td>
+      <td className="px-3 py-3 align-top">
         <p className="truncate text-[13px] font-medium">{titleCaseName(w.customerName)}</p>
         <p className="font-mono text-[11px] text-muted-foreground">{w.customerDocument}</p>
       </td>
-      <td className="max-w-[220px] px-3 py-3 align-top">
+      <td className="px-3 py-3 align-top">
         <p className="truncate text-[13px]">
           {w.brand} {w.model}
         </p>
@@ -453,31 +505,26 @@ function Row({ w, meId, onOpen }: { w: WarrantySummary; meId: string; onOpen: ()
           ) : null}
         </p>
       </td>
-      <td className="max-w-[260px] px-3 py-3 align-top">
+      <td className="px-3 py-3 align-top">
         <p className="line-clamp-2 text-[12.5px] text-foreground/85">{w.reason}</p>
       </td>
       <td className="px-3 py-3 align-top text-[12.5px] text-muted-foreground">
         {titleCaseName(w.store)}
       </td>
-      <td className="max-w-[170px] px-3 py-3 align-top">
+      <td className="px-3 py-3 align-top">
         <SupplierCell w={w} />
       </td>
       <td className="px-3 py-3 align-top">
-        <div className="flex items-center gap-2">
-          {w.assigneeId && w.assigneeName ? (
-            <ClaimChip userId={w.assigneeId} name={w.assigneeName} mine={w.assigneeId === meId} />
-          ) : null}
-          <WarrantyStatusBadge status={w.status} resolution={w.resolution} />
-        </div>
+        <AssigneeCell w={w} meId={meId} />
       </td>
-      <td className="px-4 py-3 text-right align-top">
-        <AgeChip receivedAt={w.receivedAt} closedAt={w.closedAt} closed={w.status === 'closed'} />
+      <td className="px-3 py-3 align-top">
+        <WarrantyStatusBadge status={w.status} resolution={w.resolution} className="max-w-full" />
       </td>
     </tr>
   );
 }
 
-function Card({ w, onOpen }: { w: WarrantySummary; onOpen: () => void }) {
+function Card({ w, meId, onOpen }: { w: WarrantySummary; meId: string; onOpen: () => void }) {
   return (
     <button
       type="button"
@@ -489,8 +536,17 @@ function Card({ w, onOpen }: { w: WarrantySummary; onOpen: () => void }) {
           {radicado(w.number)}
         </span>
         <WarrantyStatusBadge status={w.status} resolution={w.resolution} />
-        <span className="ml-auto">
-          <AgeChip receivedAt={w.receivedAt} closedAt={w.closedAt} closed={w.status === 'closed'} />
+        <span className="ml-auto flex items-center gap-2">
+          <span className="text-[11.5px] tabular-nums text-muted-foreground">
+            {formatDay(w.receivedAt)}
+          </span>
+          {w.assigneeName ? (
+            <ClaimChip
+              userId={w.assigneeId ?? w.assigneeName}
+              name={w.assigneeName}
+              mine={!!w.assigneeId && w.assigneeId === meId}
+            />
+          ) : null}
         </span>
       </div>
       <p className="mt-2 truncate text-[14px] font-medium">{titleCaseName(w.customerName)}</p>
@@ -504,6 +560,70 @@ function Card({ w, onOpen }: { w: WarrantySummary; onOpen: () => void }) {
         </div>
       ) : null}
     </button>
+  );
+}
+
+/**
+ * "Fecha" con su flecha (como en Pedidos): por defecto la mas reciente arriba,
+ * un clic la invierte. En movil, sin encabezado de tabla, dice el orden en
+ * palabras.
+ */
+function DateSortButton({
+  dir,
+  onToggle,
+  verbose = false,
+}: {
+  dir: 'asc' | 'desc';
+  onToggle: () => void;
+  verbose?: boolean;
+}) {
+  const tip =
+    dir === 'desc'
+      ? 'Más recientes primero · clic para ver las más antiguas'
+      : 'Más antiguas primero · clic para ver las más recientes';
+  return (
+    <button
+      type="button"
+      onClick={onToggle}
+      title={tip}
+      aria-label={tip}
+      className={cn(
+        // text-transform/letter-spacing no se heredan en <button>: se repiten.
+        'inline-flex items-center gap-1 rounded font-semibold transition-colors hover:text-foreground',
+        verbose
+          ? 'text-[12px] text-muted-foreground'
+          : 'text-[10.5px] uppercase tracking-wider text-foreground',
+      )}
+    >
+      {verbose ? (dir === 'desc' ? 'Más recientes' : 'Más antiguas') : 'Fecha'}
+      <ChevronDown className={cn('h-3 w-3 transition-transform', dir === 'asc' && 'rotate-180')} />
+    </button>
+  );
+}
+
+/**
+ * Responsable: su ficha (iniciales en su color personal, la mia solida) y el
+ * primer nombre; el completo al pasar el mouse. Los de la hoja que ya no estan
+ * en el equipo (sin id) salen tenues.
+ */
+function AssigneeCell({ w, meId }: { w: WarrantySummary; meId: string }) {
+  if (!w.assigneeName) return <span className="text-[12.5px] text-muted-foreground/50">—</span>;
+  const full = titleCaseName(w.assigneeName);
+  const gone = !w.assigneeId;
+  return (
+    <span
+      className="flex min-w-0 items-center gap-2"
+      title={gone ? `${full} · ya no está en el equipo` : full}
+    >
+      <ClaimChip
+        userId={w.assigneeId ?? w.assigneeName}
+        name={w.assigneeName}
+        mine={!gone && w.assigneeId === meId}
+      />
+      <span className={cn('truncate text-[12.5px]', gone && 'text-muted-foreground')}>
+        {full.split(/\s+/)[0]}
+      </span>
+    </span>
   );
 }
 

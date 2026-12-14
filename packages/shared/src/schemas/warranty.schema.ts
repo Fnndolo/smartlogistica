@@ -376,6 +376,8 @@ export const listWarrantiesQuerySchema = z.object({
   brand: multi(60),
   /** Motivos de cierre (clave fija o texto del agregado). */
   resolution: multi(60),
+  /** Orden por fecha de recepcion: por defecto la mas reciente arriba. */
+  dir: z.enum(['asc', 'desc']).catch('desc'),
   page: z.coerce.number().int().min(1).default(1),
   limit: z.coerce.number().int().min(1).max(100).default(50),
 });

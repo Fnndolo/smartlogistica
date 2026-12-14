@@ -39,44 +39,45 @@ export function WarrantyStatusBadge({
   resolution?: string | null;
   className?: string;
 }) {
+  // El rotulo va en su propio span: con un ancho tope (className="max-w-full"
+  // en una celda angosta) se corta con "…" y el title lo dice completo.
   if (status === 'closed') {
     const denied = resolution === 'denied';
+    const label = warrantyResolutionLabel(resolution) ?? 'Cerrada';
     return (
-      <Badge dot variant={denied ? 'destructive' : 'secondary'} className={className}>
-        {warrantyResolutionLabel(resolution) ?? 'Cerrada'}
+      <Badge dot variant={denied ? 'destructive' : 'secondary'} className={className} title={label}>
+        <span className="truncate">{label}</span>
       </Badge>
     );
   }
+  const label = warrantyStatusLabel(status);
   if (status === 'received' || status === 'at_supplier') {
     return (
-      <Badge dot variant={status === 'received' ? 'info' : 'warning'} className={className}>
-        {warrantyStatusLabel(status)}
+      <Badge
+        dot
+        variant={status === 'received' ? 'info' : 'warning'}
+        className={className}
+        title={label}
+      >
+        <span className="truncate">{label}</span>
       </Badge>
     );
   }
   return (
-    <Badge dot variant="outline" className={cn(CUSTOM_STAGE_TONE, className)}>
-      {warrantyStatusLabel(status)}
+    <Badge dot variant="outline" className={cn(CUSTOM_STAGE_TONE, className)} title={label}>
+      <span className="truncate">{label}</span>
     </Badge>
   );
 }
 
 const MONTHS = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
 
-/**
- * "2026-11-26" -> "26 nov 2026" (fechas sin hora: no se mueven por zona horaria).
- * `'auto'`: el año solo si no es el actual. Sin el, una lista de la mas vieja a
- * la mas nueva se lee revuelta ("25 nov" de 2025 encima de "20 feb").
- */
-export function formatDay(
-  value: string | null | undefined,
-  withYear: boolean | 'auto' = true,
-): string {
+/** "2026-11-26" -> "26 nov 2026" (fechas sin hora: no se mueven por zona horaria). */
+export function formatDay(value: string | null | undefined, withYear = true): string {
   if (!value) return '—';
   const [y, m, d] = value.slice(0, 10).split('-').map(Number);
   if (!y || !m || !d) return value;
-  const showYear = withYear === 'auto' ? y !== Number(todayIso().slice(0, 4)) : withYear;
-  return showYear ? `${d} ${MONTHS[m - 1]} ${y}` : `${d} ${MONTHS[m - 1]}`;
+  return withYear ? `${d} ${MONTHS[m - 1]} ${y}` : `${d} ${MONTHS[m - 1]}`;
 }
 
 /** Fecha y hora local de un ISO: "26 nov, 3:42 p. m." (con el año si no es el actual). */
