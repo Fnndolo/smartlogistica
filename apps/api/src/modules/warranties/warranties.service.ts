@@ -319,14 +319,13 @@ export class WarrantiesService {
     const where: Prisma.WarrantyWhereInput = { AND: [base, filter.where] };
 
     // Las abiertas, de la MAS VIEJA a la mas nueva: la que lleva mas dias es la
-    // que hay que mover primero. Cerradas, la ultima cerrada arriba; todas, la
-    // mas reciente arriba.
+    // que hay que mover primero. Cerradas y todas, la mas reciente arriba, por
+    // RECEPCION: es la fecha que muestra la lista (ordenar por cierre la hacia
+    // saltar) y las importadas de la hoja no traen fecha de cierre real.
     const orderBy: Prisma.WarrantyOrderByWithRelationInput[] =
-      filter.mode === 'closed'
-        ? [{ closedAt: 'desc' }, { number: 'desc' }]
-        : filter.mode === 'all'
-          ? [{ receivedAt: 'desc' }, { number: 'desc' }]
-          : [{ receivedAt: 'asc' }, { number: 'asc' }];
+      filter.mode === 'closed' || filter.mode === 'all'
+        ? [{ receivedAt: 'desc' }, { number: 'desc' }]
+        : [{ receivedAt: 'asc' }, { number: 'asc' }];
 
     const skip = (query.page - 1) * query.limit;
     const [rows, total] = await Promise.all([

@@ -63,19 +63,28 @@ export function WarrantyStatusBadge({
 
 const MONTHS = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
 
-/** "2026-11-26" -> "26 nov 2026" (fechas sin hora: no se mueven por zona horaria). */
-export function formatDay(value: string | null | undefined, withYear = true): string {
+/**
+ * "2026-11-26" -> "26 nov 2026" (fechas sin hora: no se mueven por zona horaria).
+ * `'auto'`: el año solo si no es el actual. Sin el, una lista de la mas vieja a
+ * la mas nueva se lee revuelta ("25 nov" de 2025 encima de "20 feb").
+ */
+export function formatDay(
+  value: string | null | undefined,
+  withYear: boolean | 'auto' = true,
+): string {
   if (!value) return '—';
   const [y, m, d] = value.slice(0, 10).split('-').map(Number);
   if (!y || !m || !d) return value;
-  return withYear ? `${d} ${MONTHS[m - 1]} ${y}` : `${d} ${MONTHS[m - 1]}`;
+  const showYear = withYear === 'auto' ? y !== Number(todayIso().slice(0, 4)) : withYear;
+  return showYear ? `${d} ${MONTHS[m - 1]} ${y}` : `${d} ${MONTHS[m - 1]}`;
 }
 
-/** Fecha y hora local de un ISO: "26 nov, 3:42 p. m.". */
+/** Fecha y hora local de un ISO: "26 nov, 3:42 p. m." (con el año si no es el actual). */
 export function formatMoment(iso: string): string {
   const dt = new Date(iso);
   const time = dt.toLocaleTimeString('es-CO', { hour: 'numeric', minute: '2-digit' });
-  return `${dt.getDate()} ${MONTHS[dt.getMonth()]}, ${time}`;
+  const year = dt.getFullYear() !== new Date().getFullYear() ? ` ${dt.getFullYear()}` : '';
+  return `${dt.getDate()} ${MONTHS[dt.getMonth()]}${year}, ${time}`;
 }
 
 /** Hoy en Colombia como AAAA-MM-DD (para los campos de fecha). */

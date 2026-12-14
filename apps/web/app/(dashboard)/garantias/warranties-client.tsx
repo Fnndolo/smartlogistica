@@ -428,7 +428,9 @@ function Row({ w, meId, onOpen }: { w: WarrantySummary; meId: string; onOpen: ()
         <span className="font-mono text-[12px] font-semibold text-accent-ink">
           {radicado(w.number)}
         </span>
-        <p className="mt-0.5 text-[11px] text-muted-foreground">{formatDay(w.receivedAt, false)}</p>
+        <p className="mt-0.5 text-[11px] text-muted-foreground">
+          {formatDay(w.receivedAt, 'auto')}
+        </p>
       </td>
       <td className="max-w-[200px] px-3 py-3 align-top">
         <p className="truncate text-[13px] font-medium">{titleCaseName(w.customerName)}</p>
