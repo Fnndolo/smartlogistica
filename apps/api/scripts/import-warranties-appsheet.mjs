@@ -19,7 +19,7 @@
  *      comparten el bucket, asi que se sube una sola vez.
  *
  *   2) base — DENTRO del contenedor del api (lee la hoja, el equipo y el bucket):
- *        node scripts/import-warranties-appsheet.mjs base --hoja <enlace CSV> [--aplicar] [--renumerar-existentes]
+ *        node scripts/import-warranties-appsheet.mjs base --hoja <enlace CSV> [--aplicar] [--renumerar-existentes] [--permitir-faltantes]
  *      Sin --aplicar solo muestra el plan. Con --aplicar, en UNA transaccion:
  *      borra las importadas antes (si nadie las ha trabajado en la app) y las
  *      vuelve a crear con la hoja del momento. Asi el dia del cambio se corre
@@ -773,10 +773,30 @@ async function phaseDb() {
       );
     }
 
+    // Fotos que se subieron a AppSheet DESPUES de bajar los zips: con
+    // --permitir-faltantes se importa igual. Su mensaje ya apunta a la clave
+    // fija, asi que aparecen solas en la conversacion cuando la fase
+    // "archivos" las suba (sin volver a correr esta fase).
+    const pending = keep
+      .map((it) => ({
+        it,
+        n: it.files.filter((f) => !f.broken && !inBucket.has(f.key)).length,
+      }))
+      .filter((x) => x.n > 0);
+    if (pending.length) {
+      console.log(
+        `  Archivos por subir despues: ${pending
+          .map((x) => `#${x.it.number} (hoja ${x.it.radicado}): ${x.n}`)
+          .join(' · ')}`,
+      );
+    }
+
     const blockers = [];
     if (problems.length) blockers.push('hay filas con errores');
-    if (absent.length)
-      blockers.push(`${absent.length} archivos no estan en R2 (correr la fase "archivos")`);
+    if (absent.length && !flag('permitir-faltantes'))
+      blockers.push(
+        `${absent.length} archivos no estan en R2 (correr la fase "archivos" o pasar --permitir-faltantes)`,
+      );
     if (touched.length)
       blockers.push(
         `importadas ya trabajadas en la app: ${touched.map((n) => `#${n}`).join(', ')}`,
