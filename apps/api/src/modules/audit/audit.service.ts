@@ -36,7 +36,7 @@ export function actorOf(auth: AuthContext): AuditActor {
 
 export interface AuditLogInput {
   action: string;
-  /** 'order:<id>' | 'wa:<telefono>' | 'user:<id>' | 'warehouse:<id>'. */
+  /** 'order:<id>' | 'wa:<telefono>' | 'user:<id>' | 'warehouse:<id>' | 'warranty:<id>'. */
   resource?: string | null;
   /** La frase de la fila, ya redactada ("Eliminó un mensaje del chat"). */
   summary: string;
@@ -92,6 +92,7 @@ const CATEGORY_OF: Record<string, AuditCategory> = {
   'warehouse.created': 'sedes',
   'warehouse.updated': 'sedes',
   'warehouse.archived': 'sedes',
+  'warranty.deleted': 'garantias',
 };
 
 const LOGIN_ACTIONS = ['user.login', 'user.login.failed'];

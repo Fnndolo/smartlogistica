@@ -45,7 +45,12 @@ export function useMentions(): { items: MentionItem[]; unread: number; loading: 
 
   useOrdersStream(
     useCallback(
-      (event?: { kind: string; feedUserIds?: unknown }) => {
+      (event?: {
+        kind: string;
+        feedUserIds?: unknown;
+        warrantyId?: unknown;
+        deleted?: unknown;
+      }) => {
         if (!event) return;
         if (CHAT_FEED_EVENTS.has(event.kind)) {
           qc.invalidateQueries({ queryKey: ['mentions'] });
@@ -54,6 +59,15 @@ export function useMentions(): { items: MentionItem[]; unread: number; loading: 
         if (event.kind === 'warranty.message') {
           const ids = Array.isArray(event.feedUserIds) ? event.feedUserIds.map(String) : [];
           if (myId && ids.includes(myId)) {
+            qc.invalidateQueries({ queryKey: ['warranty-mentions'] });
+          }
+          return;
+        }
+        // Eliminaron una garantia: sus menciones se van, pero solo recarga
+        // quien tenia alguna de ella (no todas las pestañas abiertas).
+        if (event.kind === 'warranty.changed' && event.deleted === true) {
+          const mine = qc.getQueryData<MentionItem[]>(['warranty-mentions']) ?? [];
+          if (mine.some((m) => m.warrantyId === event.warrantyId)) {
             qc.invalidateQueries({ queryKey: ['warranty-mentions'] });
           }
         }

@@ -50,6 +50,7 @@ import { PushService } from '../../infrastructure/push/push.service';
 import { RealtimeService } from '../../infrastructure/realtime/realtime.service';
 import { StorageService } from '../../infrastructure/storage/storage.service';
 import { getTenantContext } from '../../infrastructure/tenant-context';
+import { actorOf, AuditService } from '../audit/audit.service';
 
 type WarrantyRow = Prisma.WarrantyGetPayload<Record<string, never>>;
 type WarrantyMessageRow = Prisma.WarrantyMessageGetPayload<Record<string, never>>;
@@ -274,6 +275,7 @@ export class WarrantiesService {
     private readonly realtime: RealtimeService,
     private readonly control: ControlPlaneService,
     private readonly push: PushService,
+    private readonly audit: AuditService,
   ) {}
 
   // === Lista ===
@@ -751,6 +753,74 @@ export class WarrantiesService {
     await this.systemMessage(id, auth, input.note ? `${message}\n${input.note}` : message);
     await this.announce(id);
     return this.detail(id);
+  }
+
+  /**
+   * ELIMINAR una garantia (radicada por error, repetida, de prueba). Solo
+   * administradores. La cascada se lleva la conversacion, la actividad, las
+   * lecturas y las super menciones; lo unico que queda es una COPIA COMPLETA
+   * en la bitacora (Registros, solo el propietario), con la que se puede
+   * rehacer a mano.
+   *
+   * Los archivos NO se borran del storage: la copia los referencia por su
+   * clave, asi que una garantia eliminada por error se recupera con fotos y
+   * videos. (Las importadas de la hoja usan claves fijas que el script de
+   * importacion vuelve a verificar.)
+   */
+  async remove(id: string, auth: AuthContext): Promise<void> {
+    if (!isAdmin(auth)) {
+      throw new ForbiddenException('Solo un administrador puede eliminar una garantía.');
+    }
+    const { tenantId, prisma } = getTenantContext();
+    const row = await prisma.warranty.findUnique({
+      where: { id },
+      include: {
+        messages: { orderBy: { createdAt: 'asc' } },
+        events: { orderBy: { createdAt: 'asc' } },
+      },
+    });
+    if (!row) throw new NotFoundException('La garantía ya fue eliminada');
+
+    // P2025 = otra persona la elimino primero -> 404, no 500.
+    try {
+      await prisma.warranty.delete({ where: { id } });
+    } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2025') {
+        throw new NotFoundException('La garantía ya fue eliminada');
+      }
+      throw err;
+    }
+
+    // Las otras pestañas sueltan la lista, el panel abierto y las menciones.
+    await this.realtime.publish(tenantId, {
+      kind: 'warranty.changed',
+      warrantyId: id,
+      deleted: true,
+      number: row.number,
+      actorId: auth.userId,
+      actorName: displayName(auth),
+    });
+
+    const { messages, events, ...warranty } = row;
+    const files = messages.filter((m) => m.kind === 'file').length;
+    const received = row.receivedAt.toLocaleDateString('es-CO', {
+      day: 'numeric',
+      month: 'short',
+      year: 'numeric',
+      timeZone: 'UTC',
+    });
+    await this.audit.log(actorOf(auth), {
+      action: 'warranty.deleted',
+      resource: `warranty:${id}`,
+      summary: `Eliminó la garantía ${radicadoLabel(row.number)}`,
+      detail: [
+        `${row.customerName} · ${row.brand} ${row.model} · ${row.serial}`,
+        `Recibida el ${received} en ${row.store} · ${warrantyStatusLabel(row.status)} · ` +
+          (files === 1 ? '1 archivo' : `${files} archivos`),
+      ].join('\n'),
+      // Todo lo que tenia, tal cual estaba en la base (fechas en ISO).
+      data: JSON.parse(JSON.stringify({ warranty, messages, events })) as Record<string, unknown>,
+    });
   }
 
   // === Motivos de cierre ===

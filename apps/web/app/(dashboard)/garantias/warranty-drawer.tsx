@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  AlertTriangle,
   ArrowRight,
   ArrowRightLeft,
   Download,
@@ -20,6 +21,7 @@ import {
   RotateCw,
   SendHorizontal,
   ShieldCheck,
+  Trash2,
   Truck,
   Undo2,
   Video,
@@ -331,7 +333,13 @@ function DrawerContent({
           />
         </div>
         <div className={cn('absolute inset-0 overflow-y-auto', tab !== 'detalle' && 'invisible')}>
-          <DetailTab warranty={w} messages={messages} onEdit={() => setEditing(true)} />
+          <DetailTab
+            warranty={w}
+            messages={messages}
+            onEdit={() => setEditing(true)}
+            // Eliminar es de administradores (el API tambien lo exige).
+            onDeleted={isAdmin(me?.role) ? onClose : null}
+          />
         </div>
         <div className={cn('absolute inset-0 overflow-y-auto', tab !== 'actividad' && 'invisible')}>
           <ActivityTab events={w.events} />
@@ -1788,10 +1796,13 @@ function DetailTab({
   warranty: w,
   messages,
   onEdit,
+  onDeleted,
 }: {
   warranty: WarrantyDetail;
   messages: WarrantyMessage[];
   onEdit: () => void;
+  /** null = no puede eliminarla (no es administrador): no se muestra la zona. */
+  onDeleted: (() => void) | null;
 }) {
   const files = messages.filter((m) => m.kind === 'file');
   const [lightbox, setLightbox] = useState<number | null>(null);
@@ -1893,6 +1904,8 @@ function DetailTab({
         )}
       </section>
 
+      {onDeleted ? <DeleteWarrantyZone warranty={w} onDeleted={onDeleted} /> : null}
+
       {lightbox !== null && lightbox >= 0 ? (
         <ImageLightbox
           images={images}
@@ -1909,6 +1922,131 @@ function DetailTab({
         />
       ) : null}
     </div>
+  );
+}
+
+/**
+ * Zona de peligro (solo administradores): ELIMINAR la garantia — radicada por
+ * error, repetida o de prueba. Se va con su conversacion, archivos y
+ * actividad; en Registros queda una copia completa para recuperarla a mano.
+ * Mismo diseño que eliminar un pedido montado a mano.
+ */
+function DeleteWarrantyZone({
+  warranty: w,
+  onDeleted,
+}: {
+  warranty: WarrantyDetail;
+  onDeleted: () => void;
+}) {
+  const qc = useQueryClient();
+  const [confirming, setConfirming] = useState(false);
+  const label = radicado(w.number);
+
+  const del = useMutation({
+    mutationKey: [`op-warranty-delete-${w.id}`],
+    mutationFn: () => api.delete(`/v1/warranties/${w.id}`),
+    onSuccess: () => {
+      toast.success(`Garantía ${label} eliminada`);
+      setConfirming(false);
+      onDeleted();
+      void qc.invalidateQueries({ queryKey: ['warranties'] });
+      void qc.invalidateQueries({ queryKey: ['warranty-facets'] });
+      void qc.invalidateQueries({ queryKey: ['warranty-mentions'] });
+    },
+    onError: (err) =>
+      toast.error(err instanceof ApiError ? err.message : 'No se pudo eliminar la garantía'),
+  });
+
+  // Esc cierra SOLO la confirmacion (no el panel): se atiende antes que el
+  // del panel (captura) y se marca como usado.
+  useEffect(() => {
+    if (!confirming) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (!del.isPending) setConfirming(false);
+    };
+    document.addEventListener('keydown', onKey, true);
+    return () => document.removeEventListener('keydown', onKey, true);
+  }, [confirming, del.isPending]);
+
+  return (
+    <section className="space-y-2.5">
+      <h3 className="text-[11px] font-medium uppercase tracking-wide text-destructive/80">
+        Zona de peligro
+      </h3>
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-destructive/25 bg-destructive/[0.04] px-3.5 py-3">
+        <p className="min-w-[min(100%,180px)] flex-1 text-[12.5px] leading-relaxed text-muted-foreground">
+          ¿Se radicó por error o está repetida? Puedes eliminarla del todo.
+        </p>
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => setConfirming(true)}
+          className="shrink-0 border-destructive/40 bg-card text-destructive shadow-none hover:border-destructive hover:bg-destructive/10 hover:text-destructive"
+        >
+          <Trash2 className="h-3.5 w-3.5" />
+          Eliminar garantía
+        </Button>
+      </div>
+
+      {confirming && typeof document !== 'undefined'
+        ? createPortal(
+            <div
+              className="fixed inset-0 z-[120] flex items-center justify-center bg-scrim/55 p-4 backdrop-blur-[2px]"
+              onClick={() => (del.isPending ? null : setConfirming(false))}
+            >
+              <div
+                role="alertdialog"
+                aria-modal="true"
+                aria-labelledby="warranty-delete-title"
+                className="shadow-pop w-full max-w-sm rounded-2xl border border-border bg-card p-5"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="flex items-start gap-3">
+                  <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-destructive/10 text-destructive">
+                    <AlertTriangle className="h-[18px] w-[18px]" />
+                  </span>
+                  <div className="min-w-0">
+                    <h3
+                      id="warranty-delete-title"
+                      className="text-[15px] font-semibold leading-tight"
+                    >
+                      ¿Eliminar la garantía {label}?
+                    </h3>
+                    <p className="mt-1.5 text-[12.5px] leading-relaxed text-muted-foreground">
+                      La de <b className="text-foreground">{titleCaseName(w.customerName)}</b> (
+                      {w.brand} {w.model}) desaparece con su conversación, sus archivos y su
+                      actividad. En Registros queda una copia por si hay que recuperarla.
+                    </p>
+                  </div>
+                </div>
+                <div className="mt-4 flex flex-wrap justify-end gap-2">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setConfirming(false)}
+                    disabled={del.isPending}
+                  >
+                    Cancelar
+                  </Button>
+                  <Button
+                    variant="destructive"
+                    size="sm"
+                    onClick={() => del.mutate()}
+                    loading={del.isPending}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Sí, eliminar
+                  </Button>
+                </div>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
+    </section>
   );
 }
 

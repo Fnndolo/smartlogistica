@@ -23,6 +23,8 @@ export const auditCategorySchema = z.enum([
   'mensajes',
   'equipo',
   'sedes',
+  /** Garantias eliminadas (con la copia completa de lo que tenian). */
+  'garantias',
 ]);
 export type AuditCategory = z.infer<typeof auditCategorySchema>;
 

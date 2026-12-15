@@ -200,6 +200,13 @@ export class WarrantiesController {
     return this.warranties.update(id, body, user);
   }
 
+  /** Eliminarla del todo (solo administradores; queda la copia en Registros). */
+  @Delete(':id')
+  @HttpCode(204)
+  async remove(@Param('id') id: string, @CurrentUser() user: AuthContext): Promise<void> {
+    await this.warranties.remove(id, user);
+  }
+
   @Post(':id/status')
   @HttpCode(200)
   async changeStatus(

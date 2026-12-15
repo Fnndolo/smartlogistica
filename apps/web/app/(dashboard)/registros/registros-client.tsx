@@ -29,6 +29,8 @@ import {
   ScrollText,
   Search,
   ShieldAlert,
+  ShieldCheck,
+  ShieldX,
   Smartphone,
   Trash2,
   Truck,
@@ -62,6 +64,7 @@ const CATEGORIES: { value: AuditCategory | ''; label: string; icon: LucideIcon }
   { value: 'mensajes', label: 'Mensajes', icon: MessageCircle },
   { value: 'equipo', label: 'Equipo', icon: Users },
   { value: 'sedes', label: 'Sedes', icon: Building2 },
+  { value: 'garantias', label: 'Garantías', icon: ShieldCheck },
 ];
 const CATEGORY_VALUES = new Set(CATEGORIES.map((c) => c.value).filter(Boolean));
 
@@ -111,6 +114,8 @@ function lookOf(action: string): { icon: LucideIcon; tone: Tone } {
       return { icon: Truck, tone: 'amber' };
     case 'order.deleted':
       return { icon: FileX, tone: 'red' };
+    case 'warranty.deleted':
+      return { icon: ShieldX, tone: 'red' };
     case 'chat.message_deleted':
     case 'wa.message_deleted':
     case 'wa.chat_cleared':

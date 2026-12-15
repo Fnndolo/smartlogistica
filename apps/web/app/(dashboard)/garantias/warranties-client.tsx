@@ -20,6 +20,7 @@ import {
   Wrench,
   type LucideIcon,
 } from 'lucide-react';
+import { toast } from 'sonner';
 import {
   WARRANTY_STATUS_FILTER_ALL,
   type WarrantyFacets,
@@ -169,7 +170,7 @@ export function WarrantiesClient() {
     staleTime: 60_000,
   });
 
-  // En vivo: otra persona radica, cambia un estado o sube un archivo.
+  // En vivo: otra persona radica, cambia un estado, sube un archivo o elimina.
   useOrdersStream(
     useCallback(
       (event) => {
@@ -177,12 +178,23 @@ export function WarrantiesClient() {
         void qc.invalidateQueries({ queryKey: ['warranties'] });
         void qc.invalidateQueries({ queryKey: ['warranty-facets'] });
         const wid = typeof event.warrantyId === 'string' ? event.warrantyId : null;
-        if (wid) {
-          void qc.invalidateQueries({ queryKey: ['warranty', wid] });
-          void qc.invalidateQueries({ queryKey: ['warranty-messages', wid] });
+        if (!wid) return;
+        if (event.deleted === true) {
+          // Su detalle ya no existe: no se recarga (seria un 404). Si estaba
+          // abierta aqui, se cierra; quien la elimino ya cerro su panel.
+          if (wid === openId) {
+            setParams({ g: null, msg: null });
+            if (event.actorId !== me?.id) {
+              const who = typeof event.actorName === 'string' ? event.actorName : 'Alguien';
+              toast(`${who} eliminó esta garantía`);
+            }
+          }
+          return;
         }
+        void qc.invalidateQueries({ queryKey: ['warranty', wid] });
+        void qc.invalidateQueries({ queryKey: ['warranty-messages', wid] });
       },
-      [qc],
+      [qc, openId, setParams, me?.id],
     ),
   );
 
