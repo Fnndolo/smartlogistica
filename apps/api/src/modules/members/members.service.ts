@@ -5,11 +5,12 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import type {
-  ChangePasswordInput,
-  CreateMemberInput,
-  MemberSummary,
-  UpdateMemberInput,
+import {
+  PERMISSION_VOID_INVOICES,
+  type ChangePasswordInput,
+  type CreateMemberInput,
+  type MemberSummary,
+  type UpdateMemberInput,
 } from '@smartlogistica/shared';
 
 import { isAdmin, isOwner } from '../../common/rbac';
@@ -106,6 +107,7 @@ export class MembersService {
       createdAt: m.createdAt.toISOString(),
       warehouseIds: m.role !== 'OPERATOR' ? [] : (byUser.get(m.userId) ?? []),
       isYou: m.userId === auth.userId,
+      canVoidInvoices: canVoidOf(m),
     }));
   }
 
@@ -171,6 +173,7 @@ export class MembersService {
       createdAt: membership.createdAt.toISOString(),
       warehouseIds,
       isYou: false,
+      canVoidInvoices: canVoidOf(membership),
     };
   }
 
@@ -195,11 +198,27 @@ export class MembersService {
     }
     const prevWarehouses = await this.currentWarehouses(userId, membership.role);
 
+    // Permiso de ANULAR EN ALEGRA: solo lo da o lo quita el propietario (es
+    // control contable sobre el equipo, admins incluidos). Al propietario no
+    // se le toca: lo tiene siempre por su rol.
+    const hadVoid = membership.permissions.includes(PERMISSION_VOID_INVOICES);
+    const wantVoid = input.canVoidInvoices ?? hadVoid;
+    if (wantVoid !== hadVoid && !isOwner(auth)) {
+      throw new ForbiddenException('Solo el propietario da o quita el permiso de anular en Alegra.');
+    }
+    const permissions =
+      wantVoid === hadVoid
+        ? membership.permissions
+        : wantVoid
+          ? [...membership.permissions, PERMISSION_VOID_INVOICES]
+          : membership.permissions.filter((p) => p !== PERMISSION_VOID_INVOICES);
+
+    const roleChanged = Boolean(input.role && input.role !== membership.role);
     const updated =
-      input.role && input.role !== membership.role
+      roleChanged || wantVoid !== hadVoid
         ? await this.prisma.membership.update({
             where: { userId_tenantId: { userId, tenantId } },
-            data: { role: input.role },
+            data: { ...(roleChanged ? { role: input.role } : {}), permissions },
           })
         : membership;
 
@@ -226,6 +245,9 @@ export class MembersService {
     if (name !== membership.user.name) {
       changes.push(`Nombre: ${membership.user.name ?? '—'} → ${name ?? '—'}`);
     }
+    if (wantVoid !== hadVoid) {
+      changes.push(`Anular en Alegra: ${wantVoid ? 'puede' : 'ya no puede'}`);
+    }
     const sameSedes =
       prevWarehouses.length === warehouseIds.length &&
       prevWarehouses.every((id) => warehouseIds.includes(id));
@@ -251,6 +273,7 @@ export class MembersService {
       createdAt: membership.createdAt.toISOString(),
       warehouseIds,
       isYou: userId === auth.userId,
+      canVoidInvoices: canVoidOf(updated),
     };
   }
 
@@ -363,4 +386,9 @@ export class MembersService {
     }
     return ids;
   }
+}
+
+/** El propietario anula en Alegra siempre; los demas, si el propietario se lo dio. */
+function canVoidOf(m: { role: string; permissions: string[] }): boolean {
+  return m.role === 'OWNER' || m.permissions.includes(PERMISSION_VOID_INVOICES);
 }

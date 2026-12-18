@@ -15,6 +15,7 @@ import {
   Plus,
   ScrollText,
   Settings,
+  FileX2,
   ShieldCheck,
   Users,
 } from 'lucide-react';
@@ -63,6 +64,9 @@ const NAV_ITEMS = [
   { href: '/chats', label: 'Chats', icon: MessagesSquare, show: everyone },
   // Garantias: todo el equipo las ve y las trabaja.
   { href: '/garantias', label: 'Garantías', icon: ShieldCheck, show: everyone },
+  // Anulados: quien factura marca, contabilidad anula en Alegra. Cada quien ve
+  // los de sus sedes (contabilidad, todos).
+  { href: '/anulados', label: 'Anulados', icon: FileX2, show: everyone },
   // La bitacora: solo el propietario (ni los admins).
   { href: '/registros', label: 'Registros', icon: ScrollText, show: canSeeAudit },
   { href: '/connections', label: 'Conexiones', icon: Link2, show: canManageConnections },

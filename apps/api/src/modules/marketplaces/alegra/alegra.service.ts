@@ -14,6 +14,7 @@ import type {
   AlegraSeller,
   AlegraSyncResult,
   AlegraTestResult,
+  AlegraVoidResult,
   CreateInvoiceLine,
   InvoiceLinePreview,
   InvoicePaymentInput,
@@ -1221,6 +1222,92 @@ export class AlegraService {
     const { tenantId } = getTenantContext();
     const http = await this.client.forWarehouse(tenantId, warehouseId);
     return this.client.getInvoicePdf(http, invoiceId).catch(() => null);
+  }
+
+  /**
+   * ANULA DE VERDAD en Alegra una factura de venta y los pagos que la cobraron
+   * (Anulados -> "Anular en Alegra", solo contabilidad; el permiso lo revisa
+   * quien llama).
+   *
+   * Orden: primero los pagos y despues la factura (una factura cobrada no se
+   * deja anular con su pago vivo). Es REPETIBLE: si se corta a mitad, el
+   * siguiente intento salta lo que ya quedo anulado.
+   *
+   * Frenos antes de escribir nada:
+   *  - La factura se lee de la cuenta de la sede y su numero tiene que ser el
+   *    del pedido (nunca anular otra por un id cruzado).
+   *  - Ya anulada en Alegra (alguien lo hizo a mano): no se toca, se informa.
+   *  - Un pago que cubre OTRAS facturas no se anula: se pide hacerlo a mano.
+   *  - Al final se vuelve a leer: solo cuenta si Alegra dice "void".
+   */
+  async voidInvoiceInAlegra(
+    warehouseId: string,
+    invoice: { id: string; number: string },
+    cause: string,
+  ): Promise<AlegraVoidResult> {
+    const { tenantId } = getTenantContext();
+    const step = { label: 'leer la factura' };
+    try {
+      const http = await this.client.forWarehouse(tenantId, warehouseId).catch(() => {
+        throw new BadRequestException(
+          'La sede del pedido ya no tiene Alegra conectado: conéctalo en los Ajustes de la sede.',
+        );
+      });
+      const inv = await this.client.getInvoiceForVoid(http, invoice.id);
+      const number = inv.numberTemplate?.fullNumber ?? String(inv.id);
+      if (invoice.number && number !== invoice.number) {
+        throw new BadRequestException(
+          `En el Alegra de la sede, la factura ${invoice.id} es la ${number} y no la ${invoice.number} del pedido: no se anuló nada. Anúlala a mano en Alegra.`,
+        );
+      }
+      if (inv.status === 'void') {
+        return { invoiceNumber: number, alreadyVoid: true, payments: [] };
+      }
+
+      const payments = (inv.payments ?? []).filter((p) => p.status !== 'void');
+      // Revisar TODOS antes de anular el primero: si uno no se puede, no se
+      // deja la factura a medias.
+      step.label = 'revisar los pagos';
+      for (const p of payments) {
+        const detail = await this.client.getPayment(http, String(p.id));
+        const others = (detail.invoices ?? []).filter((i) => String(i.id) !== String(inv.id));
+        if (others.length > 0) {
+          throw new BadRequestException(
+            `El pago ${p.number ?? p.id} también cubre otras facturas en Alegra: anúlalo a mano y vuelve a intentar.`,
+          );
+        }
+      }
+
+      const voided: AlegraVoidResult['payments'] = [];
+      for (const p of payments) {
+        step.label = `anular el pago ${p.number ?? p.id}`;
+        await this.client.voidPayment(http, String(p.id));
+        voided.push({
+          id: String(p.id),
+          number: p.number != null ? String(p.number) : null,
+          amount: String(p.amount ?? ''),
+        });
+      }
+
+      step.label = 'anular la factura';
+      await this.client.voidInvoice(http, invoice.id, cause.slice(0, 250));
+
+      step.label = 'confirmar la anulación';
+      const after = await this.client.getInvoiceForVoid(http, invoice.id);
+      if (after.status !== 'void') {
+        throw new BadRequestException(
+          `Alegra respondió, pero la factura ${number} sigue en estado «${after.status ?? '?'}». Revísala en Alegra antes de reintentar.`,
+        );
+      }
+      return { invoiceNumber: number, alreadyVoid: false, payments: voided };
+    } catch (err) {
+      if (err instanceof BadRequestException) throw err;
+      // Ambiente de pruebas: la escritura se frena antes de salir (y se dice).
+      if (err instanceof Error && err.name === 'SandboxBlockedError') {
+        throw new BadRequestException(err.message);
+      }
+      throw this.alegraError(err, `No se pudo ${step.label} en Alegra`);
+    }
   }
 
   private toItem(raw: {

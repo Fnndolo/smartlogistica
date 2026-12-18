@@ -55,6 +55,11 @@ import type {
   ChatInboxItem,
   MentionItem,
   OrderSearchResult,
+  AlegraVoidResult,
+  ListVoidedOrdersQuery,
+  OrderVoidInfo,
+  VoidedOrderRow,
+  VoidedOrdersResponse,
 } from '@smartlogistica/shared';
 import {
   DELIVERY_COURIER,
@@ -70,7 +75,13 @@ import { PDFDocument } from 'pdf-lib';
 import { Prisma } from '.prisma/tenant-client';
 import type { PrismaClient } from '.prisma/tenant-client';
 
-import { canManageOrders, canSeeAudit, canTransferOrders, isAdmin } from '../../common/rbac';
+import {
+  canManageOrders,
+  canSeeAudit,
+  canTransferOrders,
+  canVoidInAlegra,
+  isAdmin,
+} from '../../common/rbac';
 import type { AuthContext } from '../../common/types/authenticated-request';
 import { SharedQueries } from '../../common/shared-queries';
 import { getTenantContext } from '../../infrastructure/tenant-context';
@@ -442,6 +453,10 @@ export class OrdersService implements OnModuleInit {
       }
     }
 
+    // ANULADOS: los marcados como anulados viven en su propia vista (Anulados),
+    // fuera de Por preparar / Facturados / generales.
+    where.voidRequestedAt = null;
+
     // Etapa (solo en sede): un pedido pasa a "Facturados" cuando se FINALIZA
     // (vtex_invoiced para marketplace; manual_completed para montados a mano),
     // NO con solo facturar en Alegra. Asi, un pedido facturado en Alegra pero
@@ -687,6 +702,7 @@ export class OrdersService implements OnModuleInit {
     const orderWhere: Prisma.OrderWhereInput = warehouseId
       ? {
           warehouseId,
+          voidRequestedAt: null,
           events:
             state === 'invoiced'
               ? { some: { type: { in: FINALIZED_EVENTS } } }
@@ -694,6 +710,7 @@ export class OrdersService implements OnModuleInit {
         }
       : {
           warehouseId: null,
+          voidRequestedAt: null,
           status: state === 'invoiced' ? { not: 'ready-for-handling' } : 'ready-for-handling',
         };
 
@@ -996,6 +1013,7 @@ export class OrdersService implements OnModuleInit {
     if (scope === 'pending') {
       const base: Prisma.OrderWhereInput = {
         warehouseId,
+        voidRequestedAt: null,
         events: { none: { type: { in: FINALIZED_EVENTS } } },
       };
       const [total, withPhoto, addrPending, unclaimed] = await Promise.all([
@@ -1011,6 +1029,7 @@ export class OrdersService implements OnModuleInit {
 
     const base: Prisma.OrderWhereInput = {
       warehouseId,
+      voidRequestedAt: null,
       events: { some: { type: { in: FINALIZED_EVENTS } } },
     };
     const [total, transit, issues, delivered] = await Promise.all([
@@ -1051,6 +1070,7 @@ export class OrdersService implements OnModuleInit {
     const pendingWhere: Prisma.OrderWhereInput = {
       ...ofMine,
       warehouse: { is: { archived: false } },
+      voidRequestedAt: null,
       events: { none: { type: { in: FINALIZED_EVENTS } } },
     };
     // "Vivos" = lo que el equipo todavia trabaja (generales + por preparar).
@@ -1076,6 +1096,7 @@ export class OrdersService implements OnModuleInit {
         where: {
           ...ofMine,
           warehouse: { is: { archived: false } },
+          voidRequestedAt: null,
           AND: [
             { events: { none: { type: { in: FINALIZED_EVENTS } } } },
             { events: { some: { type: 'invoiced' } } },
@@ -1091,7 +1112,7 @@ export class OrdersService implements OnModuleInit {
       }),
       // Novedad del envio: NO se filtra por "vivos" — cuando la transportadora
       // reporta el problema el pedido ya suele estar cerrado (Facturados).
-      prisma.order.count({ where: { ...ofMine, shippingState: 'novedad' } }),
+      prisma.order.count({ where: { ...ofMine, shippingState: 'novedad', voidRequestedAt: null } }),
       prisma.order.count({ where: { ...alive, addressStatus: null } }),
       prisma.order.count({ where: { ...alive, claimedById: null } }),
       // Carga por sede: la misma lista (y el mismo conteo) del sidebar.
@@ -1145,9 +1166,23 @@ export class OrdersService implements OnModuleInit {
       }),
       prisma.order.findMany({
         where: { id: { in: input.orderIds } },
-        select: { id: true, warehouseId: true, provider: true, status: true },
+        select: {
+          id: true,
+          warehouseId: true,
+          provider: true,
+          status: true,
+          voidRequestedAt: true,
+        },
       }),
     ]);
+    // ANULADOS: se quedan donde se marcaron (contabilidad anula con la cuenta
+    // de Alegra de esa sede). Para moverlo, primero se restaura.
+    const voided = prior.filter((p) => p.voidRequestedAt);
+    if (voided.length > 0) {
+      throw new BadRequestException(
+        `${voided.length === 1 ? 'Ese pedido está anulado' : `${voided.length} pedidos están anulados`}: no se puede mover. Restáuralo en Anulados si fue un error.`,
+      );
+    }
     // Los EXTERNOS (sin asignar y ya avanzados en VTEX) son solo trazabilidad:
     // no se asignan a sedes.
     if (
@@ -1482,6 +1517,375 @@ export class OrdersService implements OnModuleInit {
         warehouseId: order.warehouseId,
       },
     });
+  }
+
+  // === ANULADOS ===
+  //
+  // Anular tiene DOS pasos a proposito:
+  //  1. Quien factura marca el pedido como ANULADO (requestVoid). No toca
+  //     Alegra: solo deja el registro para que contabilidad sepa que anular.
+  //     El pedido sale de Por preparar / Facturados y vive en Anulados.
+  //  2. Contabilidad (propietario o quien el propietario autorice) lo anula
+  //     DE VERDAD en Alegra (voidInAlegra): pagos asociados + factura.
+  // La lista distingue siempre los dos estados (alegraVoidedAt).
+
+  /** Corta guia/cierre/factura/transferencia sobre un pedido anulado. */
+  private assertNotVoided(order: { voidRequestedAt: Date | null }): void {
+    if (order.voidRequestedAt) {
+      throw new BadRequestException(
+        'Este pedido está anulado. Si fue un error, restáuralo desde Anulados.',
+      );
+    }
+  }
+
+  async requestVoid(orderId: string, reason: string, auth: AuthContext): Promise<{ ok: true }> {
+    // Mismo candado de facturar: no marcar mientras sale la factura.
+    this.acquireLock(`${orderId}:invoice`, 'Hay una facturación en curso: espera a que termine.');
+    try {
+      const order = await this.loadAccessibleOrder(orderId, auth);
+      if (order.voidRequestedAt) {
+        throw new ConflictException('Este pedido ya está anulado.');
+      }
+      const invoice = await this.existingInvoice(orderId);
+      if (!invoice) {
+        throw new BadRequestException(
+          'Este pedido no tiene factura de Alegra: no hay nada que anular.',
+        );
+      }
+      const { tenantId, prisma } = getTenantContext();
+      const name = displayName(auth);
+      const text = reason.trim();
+      const invoiceWarehouseId = await this.invoiceWarehouseId(orderId, order.warehouseId);
+
+      // updateMany con voidRequestedAt: null = la marca es atomica (dos clics
+      // seguidos o dos personas a la vez: solo uno gana).
+      const now = new Date();
+      const won = await prisma.order.updateMany({
+        where: { id: orderId, voidRequestedAt: null },
+        data: {
+          voidRequestedAt: now,
+          voidRequestedById: auth.userId,
+          voidRequestedByName: name,
+          voidReason: text,
+          alegraVoidError: null,
+        },
+      });
+      if (won.count === 0) throw new ConflictException('Este pedido ya está anulado.');
+
+      await prisma.orderEvent.create({
+        data: {
+          orderId,
+          type: 'void_requested',
+          actorId: auth.userId,
+          actorName: name,
+          data: {
+            reason: text,
+            invoiceId: invoice.id,
+            invoiceNumber: invoice.number,
+            total: invoice.total,
+            warehouseId: invoiceWarehouseId,
+          } as Prisma.InputJsonValue,
+        },
+      });
+      await prisma.orderMessage.create({
+        data: {
+          orderId,
+          authorId: auth.userId,
+          authorName: name,
+          kind: 'system',
+          body: `Pedido ANULADO (factura ${invoice.number}). Motivo: ${text}. Queda pendiente anularla en Alegra.`.slice(
+            0,
+            500,
+          ),
+          imeis: [],
+        },
+      });
+      await this.realtime.publish(tenantId, { kind: 'orders.refresh' });
+      return { ok: true };
+    } finally {
+      this.opLocks.delete(`${orderId}:invoice`);
+    }
+  }
+
+  /** Deshace la marca (fue un error). Solo ANTES de anular en Alegra. */
+  async restoreVoid(orderId: string, auth: AuthContext): Promise<{ ok: true }> {
+    this.acquireLock(`${orderId}:void`, 'Hay una anulación en curso: espera a que termine.');
+    try {
+      const { tenantId, prisma } = getTenantContext();
+      const order = await this.loadAccessibleOrder(orderId, auth);
+      if (!order.voidRequestedAt) throw new BadRequestException('Este pedido no está anulado.');
+      if (order.alegraVoidedAt) {
+        throw new BadRequestException(
+          'La factura ya se anuló en Alegra: el pedido no se puede restaurar.',
+        );
+      }
+      if (!isAdmin(auth) && !canVoidInAlegra(auth) && order.voidRequestedById !== auth.userId) {
+        throw new ForbiddenException(
+          'Solo quien lo anuló, un administrador o contabilidad pueden restaurarlo.',
+        );
+      }
+      const won = await prisma.order.updateMany({
+        where: { id: orderId, voidRequestedAt: { not: null }, alegraVoidedAt: null },
+        data: {
+          voidRequestedAt: null,
+          voidRequestedById: null,
+          voidRequestedByName: null,
+          voidReason: null,
+          alegraVoidError: null,
+        },
+      });
+      if (won.count === 0) {
+        throw new ConflictException('El pedido cambió mientras tanto: recarga la lista.');
+      }
+      const name = displayName(auth);
+      await prisma.orderEvent.create({
+        data: {
+          orderId,
+          type: 'void_restored',
+          actorId: auth.userId,
+          actorName: name,
+          data: {
+            reason: order.voidReason,
+            requestedByName: order.voidRequestedByName,
+          } as Prisma.InputJsonValue,
+        },
+      });
+      await prisma.orderMessage.create({
+        data: {
+          orderId,
+          authorId: auth.userId,
+          authorName: name,
+          kind: 'system',
+          body: 'Pedido RESTAURADO: ya no está anulado.',
+          imeis: [],
+        },
+      });
+      await this.realtime.publish(tenantId, { kind: 'orders.refresh' });
+      return { ok: true };
+    } finally {
+      this.opLocks.delete(`${orderId}:void`);
+    }
+  }
+
+  /**
+   * Anula DE VERDAD en Alegra: los pagos asociados y la factura. Solo el
+   * propietario o a quien el propietario le dio el permiso (Equipo).
+   */
+  async voidInAlegra(orderId: string, auth: AuthContext): Promise<AlegraVoidResult> {
+    if (!canVoidInAlegra(auth)) {
+      throw new ForbiddenException(
+        'No tienes permiso para anular en Alegra. El propietario lo da desde Equipo.',
+      );
+    }
+    this.acquireLock(`${orderId}:void`, 'Ya se está anulando este pedido: espera a que termine.');
+    try {
+      const { tenantId, prisma } = getTenantContext();
+      const order = await prisma.order.findUnique({
+        where: { id: orderId },
+        select: {
+          id: true,
+          warehouseId: true,
+          voidRequestedAt: true,
+          voidReason: true,
+          alegraVoidedAt: true,
+        },
+      });
+      if (!order) throw new NotFoundException('Pedido no encontrado');
+      if (!order.voidRequestedAt) {
+        throw new BadRequestException(
+          'Primero hay que marcar el pedido como anulado (botón Anular venta).',
+        );
+      }
+      if (order.alegraVoidedAt) {
+        throw new ConflictException('Esta factura ya está anulada en Alegra.');
+      }
+      const invoice = await this.existingInvoice(orderId);
+      if (!invoice?.id) {
+        throw new BadRequestException('No se encontró la factura de Alegra de este pedido.');
+      }
+      const warehouseId = await this.invoiceWarehouseId(orderId, order.warehouseId);
+      if (!warehouseId) {
+        throw new BadRequestException(
+          'No se sabe con qué cuenta de Alegra se emitió la factura (el pedido no tiene sede).',
+        );
+      }
+
+      const cause = `Anulado desde SmartLogística: ${order.voidReason ?? 'sin motivo'}`;
+      let result: AlegraVoidResult;
+      try {
+        result = await this.alegra.voidInvoiceInAlegra(
+          warehouseId,
+          { id: invoice.id, number: invoice.number },
+          cause,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        await prisma.order
+          .update({ where: { id: orderId }, data: { alegraVoidError: msg.slice(0, 500) } })
+          .catch(() => undefined);
+        await this.realtime.publish(tenantId, { kind: 'orders.refresh' });
+        throw err;
+      }
+
+      const name = displayName(auth);
+      await prisma.order.update({
+        where: { id: orderId },
+        data: {
+          alegraVoidedAt: new Date(),
+          alegraVoidedById: auth.userId,
+          alegraVoidedByName: name,
+          alegraVoidError: null,
+        },
+      });
+      await prisma.orderEvent.create({
+        data: {
+          orderId,
+          type: 'alegra_voided',
+          actorId: auth.userId,
+          actorName: name,
+          data: {
+            invoiceId: invoice.id,
+            invoiceNumber: result.invoiceNumber,
+            alreadyVoid: result.alreadyVoid,
+            payments: result.payments,
+            warehouseId,
+          } as Prisma.InputJsonValue,
+        },
+      });
+      const paysTxt =
+        result.payments.length === 0
+          ? ''
+          : ` y ${result.payments.length === 1 ? 'su pago' : `sus ${result.payments.length} pagos`} (${result.payments
+              .map((p) => p.number ?? p.id)
+              .join(', ')})`;
+      await prisma.orderMessage.create({
+        data: {
+          orderId,
+          authorId: auth.userId,
+          authorName: name,
+          kind: 'system',
+          body: (result.alreadyVoid
+            ? `La factura ${result.invoiceNumber} ya estaba anulada en Alegra: quedó registrada como anulada.`
+            : `Factura ${result.invoiceNumber}${paysTxt} ANULADA en Alegra.`
+          ).slice(0, 500),
+          imeis: [],
+        },
+      });
+      await this.realtime.publish(tenantId, { kind: 'orders.refresh' });
+      return result;
+    } finally {
+      this.opLocks.delete(`${orderId}:void`);
+    }
+  }
+
+  /**
+   * La cuenta de Alegra con la que se EMITIO la factura: la sede guardada en
+   * el evento (facturas nuevas) o, en las viejas, la sede actual del pedido
+   * (un pedido facturado ya no se puede mover, asi que coincide).
+   */
+  private async invoiceWarehouseId(
+    orderId: string,
+    fallback: string | null,
+  ): Promise<string | null> {
+    const { prisma } = getTenantContext();
+    const ev = await prisma.orderEvent.findFirst({
+      where: { orderId, type: 'invoiced' },
+      orderBy: { createdAt: 'desc' },
+      select: { data: true },
+    });
+    const d = (ev?.data ?? {}) as Record<string, unknown>;
+    return typeof d.warehouseId === 'string' && d.warehouseId ? d.warehouseId : fallback;
+  }
+
+  async listVoided(query: ListVoidedOrdersQuery, auth: AuthContext): Promise<VoidedOrdersResponse> {
+    const { prisma } = getTenantContext();
+    const canVoid = canVoidInAlegra(auth);
+    // Contabilidad ve TODAS las sedes; el resto, las suyas (como en la sede).
+    const allowed = canVoid ? null : await this.warehouses.accessibleWarehouseIds(auth);
+    if (query.warehouse && allowed && !allowed.includes(query.warehouse)) {
+      throw new ForbiddenException('Sin acceso a esta sede');
+    }
+
+    const scope: Prisma.OrderWhereInput = {
+      voidRequestedAt: { not: null },
+      ...(query.warehouse
+        ? { warehouseId: query.warehouse }
+        : allowed
+          ? { warehouseId: { in: allowed } }
+          : {}),
+    };
+    const q = query.q?.trim();
+    const search: Prisma.OrderWhereInput = q
+      ? {
+          OR: [
+            { externalId: { contains: q, mode: 'insensitive' } },
+            { customerName: { contains: q, mode: 'insensitive' } },
+            { customerDocument: { contains: q, mode: 'insensitive' } },
+            { voidReason: { contains: q, mode: 'insensitive' } },
+            {
+              events: {
+                some: {
+                  type: 'invoiced',
+                  data: { path: ['number'], string_contains: q },
+                },
+              },
+            },
+          ],
+        }
+      : {};
+    const view: Prisma.OrderWhereInput =
+      query.vista === 'pendientes'
+        ? { alegraVoidedAt: null }
+        : query.vista === 'anuladas'
+          ? { alegraVoidedAt: { not: null } }
+          : {};
+    const where: Prisma.OrderWhereInput = { AND: [scope, search, view] };
+
+    const PAGE = 50;
+    const [total, pending, voided] = await Promise.all([
+      prisma.order.count({ where }),
+      prisma.order.count({ where: { AND: [scope, search, { alegraVoidedAt: null }] } }),
+      prisma.order.count({ where: { AND: [scope, search, { alegraVoidedAt: { not: null } }] } }),
+    ]);
+    const totalPages = Math.max(1, Math.ceil(total / PAGE));
+    const page = Math.min(Math.max(1, query.page), totalPages);
+    const rows = await prisma.order.findMany({
+      where,
+      orderBy: { voidRequestedAt: 'desc' },
+      skip: (page - 1) * PAGE,
+      take: PAGE,
+      include: {
+        items: { orderBy: { name: 'asc' }, select: { name: true, quantity: true } },
+        warehouse: { select: { name: true } },
+        events: {
+          where: { type: 'invoiced' },
+          orderBy: { createdAt: 'desc' },
+          take: 1,
+          select: { data: true },
+        },
+      },
+    });
+
+    const items: VoidedOrderRow[] = rows.map((o) => {
+      const d = (o.events[0]?.data ?? null) as Record<string, unknown> | null;
+      const str = (v: unknown) => (v == null ? '' : String(v));
+      const product = o.items
+        .map((i) => (i.quantity > 1 ? `${i.quantity} × ${i.name}` : i.name))
+        .join(' + ');
+      return {
+        orderId: o.id,
+        externalId: o.externalId,
+        provider: o.provider as VoidedOrderRow['provider'],
+        customerName: o.customerName,
+        customerDocument: o.customerDocument,
+        warehouseId: o.warehouseId,
+        warehouseName: o.warehouse?.name ?? null,
+        product: product || null,
+        invoice: d ? { id: str(d.id), number: str(d.number), total: str(d.total) } : null,
+        void: voidInfoOf(o)!,
+      };
+    });
+    return { items, counts: { pending, voided }, canVoid, page, totalPages, total };
   }
 
   // === Drawer por pedido: detalle + conversacion + actividad ===
@@ -2824,6 +3228,7 @@ export class OrdersService implements OnModuleInit {
         closed: Boolean(closed),
         lines: [],
         incomplete: null,
+        void: voidInfoOf(order),
         client: {
           name: c.name,
           identification: c.identification,
@@ -2845,6 +3250,7 @@ export class OrdersService implements OnModuleInit {
         invoice: null,
         billedTo,
         closed: false,
+        void: null,
         lines: order.items.map((i) => ({
           codes: [],
           itemId: i.sku,
@@ -2904,9 +3310,11 @@ export class OrdersService implements OnModuleInit {
       invoice: null,
       billedTo,
       closed: false,
-      // Se factura el TOTAL del pedido (envio/recargos incluidos), no solo el
-      // valor de los productos: el excedente se reparte entre las lineas.
-      lines: prorateToOrderTotal(withVerdict, Number(order.totalValue)),
+      void: null,
+      // Precio sugerido = el del PRODUCTO en el pedido, sin envio ni recargos
+      // (decision del usuario 2026-12-18: antes se repartia el total del pedido
+      // entre las lineas y la factura salia con el envio sumado).
+      lines: withVerdict,
       incomplete,
       client: {
         name: client.name,
@@ -3130,6 +3538,7 @@ export class OrdersService implements OnModuleInit {
   ): Promise<InvoiceResult> {
     await this.ensureNotExternallyInvoiced(orderId);
     const order = await this.loadAccessibleOrder(orderId, auth);
+    this.assertNotVoided(order);
     if (!order.warehouseId) {
       throw new BadRequestException('Asigna el pedido a una sede para facturar.');
     }
@@ -3330,6 +3739,9 @@ export class OrdersService implements OnModuleInit {
           id: result.id,
           status: result.status,
           total: result.total,
+          // La sede que la EMITIO (su cuenta de Alegra): anularla despues usa
+          // esa cuenta aunque el pedido se haya movido.
+          warehouseId: order.warehouseId,
         } as Prisma.InputJsonValue,
       },
     });
@@ -3878,6 +4290,7 @@ export class OrdersService implements OnModuleInit {
   ): Promise<Guide> {
     await this.ensureNotExternallyInvoiced(orderId);
     const order = await this.loadAccessibleOrder(orderId, auth);
+    this.assertNotVoided(order);
     if (!order.warehouseId) {
       throw new BadRequestException('Asigna el pedido a una sede para generar guia.');
     }
@@ -4108,6 +4521,7 @@ export class OrdersService implements OnModuleInit {
   ): Promise<Guide> {
     await this.ensureNotExternallyInvoiced(orderId);
     const order = await this.loadAccessibleOrder(orderId, auth);
+    this.assertNotVoided(order);
     if (!order.warehouseId) {
       throw new BadRequestException(
         'Asigna el pedido a una sede para emitir el soporte de entrega.',
@@ -4293,6 +4707,7 @@ export class OrdersService implements OnModuleInit {
     this.acquireLock(`${orderId}:guide`, 'Ya hay una operación en curso para este pedido.');
     try {
       const order = await this.loadAccessibleOrder(orderId, auth);
+      this.assertNotVoided(order);
       if (order.provider === 'manual') await this.finalizeManual(order, auth);
       else await this.finalizeVtex(order, auth);
       const { prisma } = getTenantContext();
@@ -4358,6 +4773,7 @@ export class OrdersService implements OnModuleInit {
   ): Promise<Guide> {
     await this.ensureNotExternallyInvoiced(orderId);
     const order = await this.loadAccessibleOrder(orderId, auth);
+    this.assertNotVoided(order);
     if (!order.warehouseId) {
       throw new BadRequestException('Asigna el pedido a una sede para generar guia.');
     }
@@ -4957,6 +5373,10 @@ export class OrdersService implements OnModuleInit {
     });
     if (!order) throw new NotFoundException('Pedido no encontrado');
 
+    // Quien anula en Alegra (el contador) trabaja la lista de Anulados de
+    // TODAS las sedes: puede abrir esos pedidos aunque no sea de la sede.
+    if (order.voidRequestedAt && canVoidInAlegra(auth)) return order;
+
     if (order.warehouseId === null) {
       if (!canManageOrders(auth)) throw new ForbiddenException('Sin acceso a este pedido');
     } else {
@@ -5070,6 +5490,7 @@ export class OrdersService implements OnModuleInit {
       invoicedAt: o.invoicedAt ? o.invoicedAt.toISOString() : null,
       packedAt: o.packedAt ? o.packedAt.toISOString() : null,
       packedByName: o.packedByName,
+      void: voidInfoOf(o),
       marketplaceCreatedAt: o.marketplaceCreatedAt.toISOString(),
       receivedAt: o.receivedAt.toISOString(),
     };
@@ -5336,44 +5757,6 @@ function pickRealEmail(...candidates: unknown[]): string | null {
 }
 
 /**
- * Ajusta los precios sugeridos para que la factura sume el TOTAL del pedido
- * (envio y recargos incluidos): eso es lo que pago el cliente y sobre eso se
- * factura. La diferencia contra la suma de productos se reparte proporcional
- * entre las lineas; cada aporte se redondea a multiplo de la cantidad (precio
- * unitario entero) y la linea mayor absorbe el remanente. Si alguna linea no
- * tiene precio (el usuario la va a llenar a mano) no se toca nada.
- */
-function prorateToOrderTotal<T extends { codes: string[]; suggestedPrice: string | null }>(
-  lines: T[],
-  orderTotal: number,
-): T[] {
-  if (lines.length === 0 || !Number.isFinite(orderTotal) || orderTotal <= 0) return lines;
-  if (lines.some((l) => l.suggestedPrice == null || Number.isNaN(Number(l.suggestedPrice)))) {
-    return lines;
-  }
-  // OJO: cada linea es UN equipo (una foto), cantidad 1 — aunque `codes` traiga
-  // 2 IMEIs (dual-SIM). Usar codes.length como cantidad duplicaba la suma y el
-  // prorrateo "bajaba" el precio hasta la mitad para cuadrar el total.
-  const totals = lines.map((l) => Number(l.suggestedPrice));
-  const sum = totals.reduce((a, b) => a + b, 0);
-  const diff = Math.round(orderTotal - sum);
-  if (sum <= 0 || diff === 0) return lines;
-
-  const maxIdx = totals.indexOf(Math.max(...totals));
-  const shares = lines.map((_, i) =>
-    i === maxIdx ? 0 : Math.round((diff * (totals[i] ?? 0)) / sum),
-  );
-  shares[maxIdx] = diff - shares.reduce((a, b) => a + b, 0);
-
-  const adjusted = lines.map((l, i) => ({
-    ...l,
-    suggestedPrice: String(Number(l.suggestedPrice) + (shares[i] ?? 0)),
-  }));
-  // Un descuento enorme podria dejar precios negativos: mejor no sugerir nada raro.
-  return adjusted.some((l) => Number(l.suggestedPrice) < 0) ? lines : adjusted;
-}
-
-/**
  * Precio unitario (desde VTEX) para una linea de factura. El nombre del producto
  * viene de Alegra; lo cruzamos con los items del pedido por coincidencia de tokens.
  * Con un solo item en el pedido, ese es el precio. null si no hay match.
@@ -5470,4 +5853,26 @@ function contentDisposition(fileName: string): string {
     .replace(/[^\x20-\x7E]/g, '_')
     .replace(/"/g, '');
   return `inline; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(fileName)}`;
+}
+
+/** Estado de anulacion del pedido (null = no anulado). */
+function voidInfoOf(o: {
+  voidRequestedAt: Date | null;
+  voidRequestedById: string | null;
+  voidRequestedByName: string | null;
+  voidReason: string | null;
+  alegraVoidedAt: Date | null;
+  alegraVoidedByName: string | null;
+  alegraVoidError: string | null;
+}): OrderVoidInfo | null {
+  if (!o.voidRequestedAt) return null;
+  return {
+    requestedAt: o.voidRequestedAt.toISOString(),
+    requestedById: o.voidRequestedById,
+    requestedByName: o.voidRequestedByName,
+    reason: o.voidReason ?? '',
+    alegraVoidedAt: o.alegraVoidedAt ? o.alegraVoidedAt.toISOString() : null,
+    alegraVoidedByName: o.alegraVoidedByName,
+    alegraError: o.alegraVoidError,
+  };
 }

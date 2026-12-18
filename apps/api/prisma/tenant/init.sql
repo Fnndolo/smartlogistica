@@ -368,6 +368,14 @@ CREATE TABLE "Order" (
     "packedAt" TIMESTAMP(3),
     "packedById" TEXT,
     "packedByName" TEXT,
+    "voidRequestedAt" TIMESTAMP(3),
+    "voidRequestedById" TEXT,
+    "voidRequestedByName" TEXT,
+    "voidReason" TEXT,
+    "alegraVoidedAt" TIMESTAMP(3),
+    "alegraVoidedById" TEXT,
+    "alegraVoidedByName" TEXT,
+    "alegraVoidError" TEXT,
     "marketplaceCreatedAt" TIMESTAMP(3) NOT NULL,
     "receivedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updatedAt" TIMESTAMP(3) NOT NULL,
@@ -695,6 +703,9 @@ CREATE INDEX "Order_invoicedAt_idx" ON "Order"("invoicedAt" DESC);
 
 -- CreateIndex
 CREATE INDEX "Order_packedAt_idx" ON "Order"("packedAt");
+
+-- CreateIndex
+CREATE INDEX "Order_voidRequestedAt_idx" ON "Order"("voidRequestedAt");
 
 -- CreateIndex
 CREATE UNIQUE INDEX "Order_provider_accountName_externalId_key" ON "Order"("provider", "accountName", "externalId");

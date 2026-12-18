@@ -8,15 +8,19 @@ import {
   CheckCircle2,
   ChevronDown,
   CreditCard,
+  FileX2,
   Loader2,
   Plus,
   ReceiptText,
   RefreshCw,
   Search,
   Trash2,
+  Undo2,
   User,
   Zap,
 } from 'lucide-react';
+import { format } from 'date-fns/format';
+import { es } from 'date-fns/locale/es';
 import { toast } from 'sonner';
 import {
   INVOICE_WARNINGS_CODE,
@@ -30,16 +34,27 @@ import {
   type InvoicePreview,
   type InvoiceResult,
   type InvoiceWarnings,
+  type OrderVoidInfo,
   type ProcessAllResult,
 } from '@smartlogistica/shared';
 
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { useCurrentUser } from '@/components/providers/current-user-provider';
 import { ApiError, api } from '@/lib/api-client';
+import { canVoidInAlegra, isAdmin } from '@/lib/rbac';
 import { cn } from '@/lib/utils';
 
 import { clearDraft, getDraft, setDraft } from './panel-drafts';
 import { useOrderGuides } from './use-guide-module';
+import {
+  RequestVoidDialog,
+  RestoreVoidDialog,
+  VoidInAlegraDialog,
+  VoidStateBadge,
+  canRestoreVoid,
+  voidStateOf,
+} from './void-ui';
 
 interface Line {
   key: string;
@@ -117,11 +132,14 @@ const PAYMENT_METHODS: { value: InvoicePaymentMethod; label: string }[] = [
 
 export function InvoicePanel({
   orderId,
+  externalId,
   manual = false,
   provider,
   addiGuide = null,
 }: {
   orderId: string;
+  /** Nº del pedido (para los avisos de anular). */
+  externalId: string;
   manual?: boolean;
   /** Canal del pedido (vtex, manual...): las guias se apagan por canal. */
   provider: string;
@@ -467,7 +485,10 @@ export function InvoicePanel({
       <InvoicedView
         invoice={emitted}
         orderId={orderId}
+        externalId={externalId}
         manual={manual}
+        // ANULADO: el preview trae la marca (justo despues de facturar aun no).
+        voidInfo={preview?.invoice ? preview.void : null}
         // Solo con las guias apagadas el cierre depende de este panel; y solo
         // se sabe si cerro cuando el preview ya trae la factura (justo despues
         // de facturar aun puede venir el de antes).
@@ -624,9 +645,9 @@ export function InvoicePanel({
           </div>
         ) : null}
 
-        {/* Total del pedido: cierra la seccion de productos (.total-row del mockup). */}
+        {/* Total a facturar (suma de las lineas): cierra la seccion de productos (.total-row del mockup). */}
         <div className="!mt-1 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-border pt-3 text-[15px]">
-          <span className="text-muted-foreground">Total del pedido</span>
+          <span className="text-muted-foreground">Total a facturar</span>
           <b className="text-[17px] font-extrabold tracking-[-0.01em] tabular-nums">
             {formatCOP(total)}
           </b>
@@ -1442,18 +1463,23 @@ function ItemPicker({
 function InvoicedView({
   invoice,
   orderId,
+  externalId,
   manual,
+  voidInfo,
   closeState,
 }: {
   invoice: { number: string; total: string; status: string };
   orderId: string;
+  externalId: string;
   manual: boolean;
+  voidInfo: OrderVoidInfo | null;
   /** Solo con las guias APAGADAS (el cierre sale al facturar): null = no
    *  aplica o aun no se sabe; 'pending' = la factura quedo pero VTEX no. */
   closeState: 'closed' | 'pending' | null;
 }) {
   const qc = useQueryClient();
   const paid = invoice.status === 'closed';
+  const [voiding, setVoiding] = useState(false);
 
   // Reintentar el cierre (VTEX caido al facturar, o pedido facturado antes de
   // apagar las guias). Idempotente en el server: nunca factura dos veces.
@@ -1471,6 +1497,17 @@ function InvoicedView({
     onError: (err) =>
       toast.error(err instanceof ApiError ? err.message : 'No se pudo cerrar el pedido'),
   });
+
+  if (voidInfo) {
+    return (
+      <VoidedInvoiceView
+        invoice={invoice}
+        orderId={orderId}
+        externalId={externalId}
+        info={voidInfo}
+      />
+    );
+  }
 
   return (
     <div className="p-[22px]">
@@ -1530,11 +1567,195 @@ function InvoicedView({
         </div>
       ) : null}
       <p className="mt-4 text-center text-xs leading-[1.45] text-hint">
-        Este pedido ya fue facturado; el PDF está en la conversación. Para volver a facturar, anula
-        primero la factura en Alegra.
+        Este pedido ya fue facturado; el PDF está en la conversación.
       </p>
+      {/* ANULAR (paso 1): no toca Alegra, deja el registro para contabilidad. */}
+      <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-[14px] border border-destructive/20 bg-destructive/[0.035] px-4 py-3">
+        <p className="min-w-[min(100%,200px)] flex-1 text-[12.5px] leading-[1.45] text-muted-foreground">
+          ¿Hay que anular esta venta? Queda en <b className="text-foreground">Anulados</b> para que
+          contabilidad anule la factura en Alegra.
+        </p>
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => setVoiding(true)}
+          className="h-auto shrink-0 rounded-[11px] border-destructive/40 bg-card px-[16px] py-2 text-[13px] font-extrabold text-destructive shadow-none hover:border-destructive hover:bg-destructive/10 hover:text-destructive"
+        >
+          <FileX2 className="h-3.5 w-3.5" />
+          Anular venta
+        </Button>
+      </div>
+      {voiding ? (
+        <RequestVoidDialog
+          orderId={orderId}
+          externalId={externalId}
+          invoiceNumber={invoice.number}
+          onClose={() => setVoiding(false)}
+        />
+      ) : null}
     </div>
   );
+}
+
+/**
+ * El pedido esta ANULADO: en vez de "factura emitida" se ve el estado de la
+ * anulacion, que distingue si la factura ya se anulo DE VERDAD en Alegra.
+ */
+function VoidedInvoiceView({
+  invoice,
+  orderId,
+  externalId,
+  info,
+}: {
+  invoice: { number: string; total: string };
+  orderId: string;
+  externalId: string;
+  info: OrderVoidInfo;
+}) {
+  const me = useCurrentUser();
+  const canVoid = canVoidInAlegra(me);
+  const state = voidStateOf(info);
+  const restorable = canRestoreVoid(
+    info,
+    me ? { id: me.id, isAdmin: isAdmin(me.role), canVoid } : null,
+  );
+  const [dialog, setDialog] = useState<'restore' | 'alegra' | null>(null);
+
+  return (
+    <div className="p-[22px]">
+      <div
+        className={cn(
+          'rounded-[14px] border p-6 text-center shadow-[var(--shadow-card)]',
+          state === 'voided'
+            ? 'border-border bg-muted/40'
+            : 'border-destructive/20 bg-destructive/[0.05]',
+        )}
+      >
+        <span
+          className={cn(
+            'mx-auto grid h-11 w-11 place-items-center rounded-[13px]',
+            state === 'voided'
+              ? 'bg-muted text-muted-foreground'
+              : 'bg-destructive/10 text-destructive',
+          )}
+        >
+          <FileX2 className="h-5 w-5" />
+        </span>
+        <h3 className="mt-3 break-words text-base font-extrabold tracking-[-0.01em]">
+          Venta anulada
+        </h3>
+        <p className="mt-1.5 text-[13.5px] tabular-nums text-muted-foreground">
+          Factura{' '}
+          <span
+            className={cn(
+              'break-all font-mono text-[0.95em] text-foreground',
+              state === 'voided' && 'line-through decoration-muted-foreground/60',
+            )}
+          >
+            {invoice.number}
+          </span>{' '}
+          · Total {formatCOP(Number(invoice.total))}
+        </p>
+        <VoidStateBadge info={info} className="mt-2.5" />
+      </div>
+
+      <dl className="mt-3 space-y-2.5 rounded-[14px] border border-border bg-card px-4 py-3.5 text-[12.5px]">
+        <div>
+          <dt className="text-[10.5px] font-semibold uppercase tracking-wider text-muted-foreground">
+            Motivo
+          </dt>
+          <dd className="mt-0.5 whitespace-pre-wrap break-words leading-[1.45] text-foreground">
+            {info.reason}
+          </dd>
+        </div>
+        <div className="flex flex-wrap gap-x-6 gap-y-2">
+          <div>
+            <dt className="text-[10.5px] font-semibold uppercase tracking-wider text-muted-foreground">
+              Anulada por
+            </dt>
+            <dd className="mt-0.5 text-foreground">
+              {info.requestedByName ?? '—'}{' '}
+              <span className="text-muted-foreground">· {formatWhen(info.requestedAt)}</span>
+            </dd>
+          </div>
+          {info.alegraVoidedAt ? (
+            <div>
+              <dt className="text-[10.5px] font-semibold uppercase tracking-wider text-muted-foreground">
+                Anulada en Alegra por
+              </dt>
+              <dd className="mt-0.5 text-foreground">
+                {info.alegraVoidedByName ?? '—'}{' '}
+                <span className="text-muted-foreground">· {formatWhen(info.alegraVoidedAt)}</span>
+              </dd>
+            </div>
+          ) : null}
+        </div>
+        {state === 'error' ? (
+          <p className="flex items-start gap-2 rounded-[10px] bg-destructive/[0.06] px-3 py-2 text-[12px] leading-[1.45] text-destructive">
+            <AlertTriangle className="mt-px h-3.5 w-3.5 shrink-0" />
+            <span className="min-w-0 break-words">{info.alegraError}</span>
+          </p>
+        ) : null}
+      </dl>
+
+      {state !== 'voided' && (restorable || canVoid) ? (
+        <div className="mt-3 flex flex-wrap justify-center gap-2">
+          {restorable ? (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setDialog('restore')}
+              className="h-auto rounded-[11px] border-input bg-card px-[16px] py-2 text-[13px] font-extrabold text-muted-foreground shadow-none hover:border-accent hover:bg-card hover:text-accent"
+            >
+              <Undo2 className="h-3.5 w-3.5" />
+              Restaurar
+            </Button>
+          ) : null}
+          {canVoid ? (
+            <Button
+              variant="destructive"
+              size="sm"
+              onClick={() => setDialog('alegra')}
+              className="h-auto rounded-[11px] px-[16px] py-2 text-[13px] font-extrabold"
+            >
+              <FileX2 className="h-3.5 w-3.5" />
+              {state === 'error' ? 'Reintentar en Alegra' : 'Anular en Alegra'}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+      <p className="mt-4 text-center text-xs leading-[1.45] text-hint">
+        {state === 'voided'
+          ? 'La factura y sus pagos quedaron anulados en Alegra.'
+          : canVoid
+            ? 'Anular en Alegra anula la factura y los pagos que la cobraron.'
+            : 'Contabilidad la anula en Alegra desde Anulados.'}
+      </p>
+
+      {dialog === 'restore' ? (
+        <RestoreVoidDialog
+          orderId={orderId}
+          externalId={externalId}
+          onClose={() => setDialog(null)}
+        />
+      ) : dialog === 'alegra' ? (
+        <VoidInAlegraDialog
+          orderId={orderId}
+          externalId={externalId}
+          invoiceNumber={invoice.number}
+          onClose={() => setDialog(null)}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+function formatWhen(iso: string): string {
+  try {
+    return format(new Date(iso), 'd MMM yyyy, h:mm a', { locale: es });
+  } catch {
+    return iso;
+  }
 }
 
 function formatCOP(value: number): string {

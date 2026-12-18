@@ -1,5 +1,7 @@
 import { z } from 'zod';
 
+import { orderVoidInfoSchema } from './order-void.schema';
+
 /** Item del catalogo de Alegra (para el selector manual de producto). */
 export const alegraItemSchema = z.object({
   id: z.string(),
@@ -177,6 +179,9 @@ export const invoicePreviewSchema = z.object({
   /** AVISO de la IA para las lineas de las FOTOS: falta facturar parte del
    *  pedido (p. ej. el reloj del combo). null = completo o no se pudo revisar. */
   incomplete: invoiceIncompleteSchema.nullable().default(null),
+  /** El pedido esta marcado como ANULADO (null = no). El panel de la factura
+   *  muestra el estado y, si aun no se anulo en Alegra, deja restaurarlo. */
+  void: orderVoidInfoSchema.nullable().default(null),
 });
 export type InvoicePreview = z.infer<typeof invoicePreviewSchema>;
 

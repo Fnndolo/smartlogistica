@@ -1,5 +1,7 @@
 import { z } from 'zod';
 
+import { orderVoidInfoSchema } from './order-void.schema';
+
 export const orderStatusSchema = z.enum(['ready-for-handling']);
 export type OrderStatus = z.infer<typeof orderStatusSchema>;
 
@@ -138,6 +140,8 @@ export const orderSummarySchema = z.object({
   /** Cuando se EMPACO y quien. null = todavia en la cola. */
   packedAt: z.string().datetime().nullable().default(null),
   packedByName: z.string().nullable().default(null),
+  /** Marcado como ANULADO (ver order-void.schema). null = venta vigente. */
+  void: orderVoidInfoSchema.nullable().default(null),
   marketplaceCreatedAt: z.string().datetime(),
   receivedAt: z.string().datetime(),
 });

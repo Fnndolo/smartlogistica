@@ -14,6 +14,7 @@ import {
   Building2,
   ChevronDown,
   FileX,
+  FileX2,
   Layers,
   Loader2,
   LogIn,
@@ -65,6 +66,7 @@ const CATEGORIES: { value: AuditCategory | ''; label: string; icon: LucideIcon }
   { value: 'equipo', label: 'Equipo', icon: Users },
   { value: 'sedes', label: 'Sedes', icon: Building2 },
   { value: 'garantias', label: 'Garantías', icon: ShieldCheck },
+  { value: 'anulados', label: 'Anulados', icon: FileX2 },
 ];
 const CATEGORY_VALUES = new Set(CATEGORIES.map((c) => c.value).filter(Boolean));
 
@@ -116,6 +118,12 @@ function lookOf(action: string): { icon: LucideIcon; tone: Tone } {
       return { icon: FileX, tone: 'red' };
     case 'warranty.deleted':
       return { icon: ShieldX, tone: 'red' };
+    case 'void_requested':
+      return { icon: FileX2, tone: 'amber' };
+    case 'void_restored':
+      return { icon: Undo2, tone: 'muted' };
+    case 'alegra_voided':
+      return { icon: FileX2, tone: 'red' };
     case 'chat.message_deleted':
     case 'wa.message_deleted':
     case 'wa.chat_cleared':

@@ -51,6 +51,7 @@ export class SessionGuard implements CanActivate {
       activeTenantId: result.activeTenantId,
       activeTenantSlug: result.activeTenantSlug,
       role: result.role,
+      permissions: result.permissions,
     };
 
     return true;

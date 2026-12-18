@@ -27,6 +27,9 @@ export const memberSummarySchema = z.object({
   warehouseIds: z.array(z.string()),
   /** El propio usuario que consulta (para no dejarle quitarse el acceso). */
   isYou: z.boolean(),
+  /** Puede anular DE VERDAD en Alegra (Anulados). El propietario siempre;
+   *  a los demas se lo da el propietario. */
+  canVoidInvoices: z.boolean().default(false),
 });
 export type MemberSummary = z.infer<typeof memberSummarySchema>;
 
@@ -49,6 +52,8 @@ export const updateMemberSchema = z.object({
   name: z.string().trim().min(2, 'Minimo 2 caracteres').max(80).optional(),
   role: tenantRoleSchema.optional(),
   warehouseIds: z.array(z.string()).max(100).optional(),
+  /** Dar o quitar el permiso de anular en Alegra. Solo el propietario. */
+  canVoidInvoices: z.boolean().optional(),
 });
 export type UpdateMemberInput = z.infer<typeof updateMemberSchema>;
 

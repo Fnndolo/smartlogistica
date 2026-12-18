@@ -412,6 +412,31 @@ export class AlegraClient {
   }
 
   /**
+   * Una factura por id CON sus pagos (para anularla). A diferencia de
+   * getInvoice, los errores SI suben: anular a ciegas no es opcion.
+   */
+  async getInvoiceForVoid(http: AxiosInstance, id: string): Promise<AlegraInvoiceForVoid> {
+    const res = await http.get<AlegraInvoiceForVoid>(`/invoices/${encodeURIComponent(id)}`);
+    return res.data;
+  }
+
+  /** Un pago por id: a que facturas se aplico (no anular uno que cubre otras). */
+  async getPayment(http: AxiosInstance, id: string): Promise<AlegraPaymentDetail> {
+    const res = await http.get<AlegraPaymentDetail>(`/payments/${encodeURIComponent(id)}`);
+    return res.data;
+  }
+
+  /** Anula un pago recibido (queda en Alegra con estado "void", sin efecto contable). */
+  async voidPayment(http: AxiosInstance, id: string): Promise<void> {
+    await http.post(`/payments/${encodeURIComponent(id)}/void`, {});
+  }
+
+  /** Anula una factura de venta (`cause` = el motivo que queda en Alegra). */
+  async voidInvoice(http: AxiosInstance, id: string, cause: string): Promise<void> {
+    await http.post(`/invoices/${encodeURIComponent(id)}/void`, { cause });
+  }
+
+  /**
    * PDF de una factura. Alegra lo expone en `?fields=pdf` como una URL de CDN
    * (publica); descargamos esa URL y devolvemos el binario. null si no hay PDF.
    */
@@ -454,6 +479,24 @@ export interface AlegraInvoiceResult {
   // DEBIT_TRANSFER|CREDIT_TRANSFER|CASH|DEBIT_CARD|... (ver mapeo en alegra.service).
   paymentForm?: string;
   paymentMethod?: string;
+}
+
+/** Factura con lo que hace falta para ANULARLA: su estado y los pagos que la cobraron. */
+export interface AlegraInvoiceForVoid extends AlegraInvoiceResult {
+  payments?: Array<{
+    id: number | string;
+    number?: string | number | null;
+    amount?: number | string;
+    status?: string;
+  }> | null;
+}
+
+/** Pago recibido: a que facturas se aplico. */
+export interface AlegraPaymentDetail {
+  id: number | string;
+  status?: string;
+  amount?: number | string;
+  invoices?: Array<{ id: number | string; amount?: number | string }> | null;
 }
 
 /** Factura tal como viene en el LISTADO (lo que hace falta para reconocer una gemela). */

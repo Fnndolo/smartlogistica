@@ -73,6 +73,12 @@ import {
   type MentionItem,
   type OrderSearchResult,
   type OrderEvent,
+  listVoidedOrdersQuerySchema,
+  requestOrderVoidSchema,
+  type AlegraVoidResult,
+  type ListVoidedOrdersQuery,
+  type RequestOrderVoidInput,
+  type VoidedOrdersResponse,
   type OrderMessage,
   type ProcessAllInput,
   type ProcessAllResult,
@@ -241,6 +247,18 @@ export class OrdersController {
       one(q).trim().slice(0, 160),
       user,
     );
+  }
+
+  /**
+   * ANULADOS: los pedidos marcados como anulados, con su estado en Alegra
+   * (por anular / anulada). Ruta literal: antes de :id.
+   */
+  @Get('voided')
+  async voided(
+    @Query(new ZodValidationPipe(listVoidedOrdersQuerySchema)) query: ListVoidedOrdersQuery,
+    @CurrentUser() user: AuthContext,
+  ): Promise<VoidedOrdersResponse> {
+    return this.orders.listVoided(query, user);
   }
 
   /** Busqueda global (generales + todas las sedes). Ruta literal: antes de :id. */
@@ -643,6 +661,41 @@ export class OrdersController {
     @CurrentUser() user: AuthContext,
   ): Promise<Guide> {
     return this.orders.generateDeliverySupport(id, body, user);
+  }
+
+  /**
+   * Marca el pedido como ANULADO (paso 1). No toca Alegra: deja el registro
+   * para que contabilidad anule la factura desde Anulados.
+   */
+  @Post(':id/void')
+  @HttpCode(200)
+  async requestVoid(
+    @Param('id') id: string,
+    @Body(new ZodValidationPipe(requestOrderVoidSchema)) body: RequestOrderVoidInput,
+    @CurrentUser() user: AuthContext,
+  ): Promise<{ ok: true }> {
+    return this.orders.requestVoid(id, body.reason, user);
+  }
+
+  /** Deshace la marca de anulado (antes de anular en Alegra). */
+  @Post(':id/void/restore')
+  @HttpCode(200)
+  async restoreVoid(
+    @Param('id') id: string,
+    @CurrentUser() user: AuthContext,
+  ): Promise<{ ok: true }> {
+    return this.orders.restoreVoid(id, user);
+  }
+
+  /** Anula DE VERDAD en Alegra (paso 2): pagos + factura. Solo contabilidad. */
+  @Post(':id/void/alegra')
+  @HttpCode(200)
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
+  async voidInAlegra(
+    @Param('id') id: string,
+    @CurrentUser() user: AuthContext,
+  ): Promise<AlegraVoidResult> {
+    return this.orders.voidInAlegra(id, user);
   }
 
   /**

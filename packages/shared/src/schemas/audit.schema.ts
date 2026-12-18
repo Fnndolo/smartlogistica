@@ -25,6 +25,8 @@ export const auditCategorySchema = z.enum([
   'sedes',
   /** Garantias eliminadas (con la copia completa de lo que tenian). */
   'garantias',
+  /** Ventas marcadas como anuladas, restauradas y anuladas en Alegra. */
+  'anulados',
 ]);
 export type AuditCategory = z.infer<typeof auditCategorySchema>;
 

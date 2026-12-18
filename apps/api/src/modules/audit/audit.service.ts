@@ -60,6 +60,9 @@ const EVENT_ACTIONS = [
   'unpacked',
   'invoiced_product_mismatch',
   'invoiced_incomplete',
+  'void_requested',
+  'void_restored',
+  'alegra_voided',
 ] as const;
 
 const CATEGORY_OF: Record<string, AuditCategory> = {
@@ -93,6 +96,10 @@ const CATEGORY_OF: Record<string, AuditCategory> = {
   'warehouse.updated': 'sedes',
   'warehouse.archived': 'sedes',
   'warranty.deleted': 'garantias',
+  // Anular: marcar (quien factura), restaurar y anular en Alegra (contabilidad).
+  void_requested: 'anulados',
+  void_restored: 'anulados',
+  alegra_voided: 'anulados',
 };
 
 const LOGIN_ACTIONS = ['user.login', 'user.login.failed'];
@@ -450,6 +457,26 @@ function describe(
           : 'Emitió la factura en Alegra',
         detail: null,
       };
+    case 'void_requested':
+      return {
+        summary: `Anuló la venta${str(d.invoiceNumber) ? ` · factura ${str(d.invoiceNumber)}` : ''} (pendiente anular en Alegra)`,
+        detail: str(d.reason) ? `Motivo: ${str(d.reason)}` : null,
+      };
+    case 'void_restored':
+      return {
+        summary: 'Restauró el pedido: ya no está anulado',
+        detail: str(d.reason) ? `Motivo con que se había anulado: ${str(d.reason)}` : null,
+      };
+    case 'alegra_voided': {
+      const pays = Array.isArray(d.payments) ? d.payments.length : 0;
+      return {
+        summary:
+          d.alreadyVoid === true
+            ? `Registró como anulada la factura ${str(d.invoiceNumber) ?? ''} (ya estaba anulada en Alegra)`
+            : `Anuló en Alegra la factura ${str(d.invoiceNumber) ?? ''}${pays ? ` y ${pays === 1 ? 'su pago' : `${pays} pagos`}` : ''}`,
+        detail: null,
+      };
+    }
     case 'guide_generated': {
       const number = str(d.number) ?? '';
       if (d.via === 'domicilio') {

@@ -1,4 +1,4 @@
-import type { TenantRole } from '@smartlogistica/shared';
+import { PERMISSION_VOID_INVOICES, type TenantRole } from '@smartlogistica/shared';
 
 /**
  * Permisos en el CLIENTE. Es el espejo exacto de apps/api/src/common/rbac.ts:
@@ -96,6 +96,19 @@ export function canManageConnections(role: MaybeRole): boolean {
 /** Crear, renombrar y archivar sedes (WarehousesService: solo administradores). */
 export function canManageWarehouses(role: MaybeRole): boolean {
   return isAdmin(role);
+}
+
+/**
+ * ANULAR EN ALEGRA (paso 2 de Anulados: factura + pagos). El propietario
+ * siempre; los demas solo si el propietario les dio el permiso en Equipo.
+ * Espejo de canVoidInAlegra() del API. Marcar un pedido como anulado (paso 1)
+ * NO pasa por aqui: lo hace quien factura.
+ */
+export function canVoidInAlegra(
+  user: { role: MaybeRole; permissions?: string[] } | null | undefined,
+): boolean {
+  if (!user) return false;
+  return isOwner(user.role) || (user.permissions ?? []).includes(PERMISSION_VOID_INVOICES);
 }
 
 /** Borrar mensajes de OTRAS personas en la conversacion del pedido. */

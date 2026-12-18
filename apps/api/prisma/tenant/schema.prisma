@@ -548,6 +548,19 @@ model Order {
   packedAt             DateTime?
   packedById           String?
   packedByName         String?
+  // ANULADOS (dos pasos). Marca PROPIA fuera de `status` por la misma razon
+  // que packedAt. 1) Quien factura lo MARCA como anulado (no toca Alegra): sale
+  // de Por preparar/Facturados y queda en Anulados para contabilidad.
+  voidRequestedAt      DateTime?
+  voidRequestedById    String?
+  voidRequestedByName  String?
+  voidReason           String?
+  // 2) Contabilidad lo anula DE VERDAD en Alegra (factura + pagos).
+  alegraVoidedAt       DateTime?
+  alegraVoidedById     String?
+  alegraVoidedByName   String?
+  // Ultimo intento fallido de anular en Alegra (se limpia al lograrlo).
+  alegraVoidError      String?
   marketplaceCreatedAt DateTime
   receivedAt           DateTime  @default(now())
   updatedAt            DateTime  @updatedAt
@@ -574,6 +587,7 @@ model Order {
   @@index([receivedAt(sort: Desc)])
   @@index([invoicedAt(sort: Desc)])
   @@index([packedAt])
+  @@index([voidRequestedAt])
 }
 
 model OrderItem {

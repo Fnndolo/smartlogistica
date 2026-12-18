@@ -1,3 +1,5 @@
+import { PERMISSION_VOID_INVOICES } from '@smartlogistica/shared';
+
 import type { AuthContext } from './types/authenticated-request';
 
 /**
@@ -80,6 +82,19 @@ export function canManageOrders(auth: AuthContext): boolean {
  */
 export function canUseWhatsapp(auth: AuthContext): boolean {
   return isAdmin(auth) || auth.role === 'GESTOR';
+}
+
+/**
+ * ANULAR DE VERDAD en Alegra (la factura y sus pagos) un pedido que alguien
+ * marco como anulado. Es trabajo de CONTABILIDAD: el propietario siempre, y
+ * quien el propietario autorice uno por uno (permiso 'invoices.void' de la
+ * membresia, se da en Equipo). Ni los admins pasan por su rol.
+ *
+ * OJO: MARCAR un pedido como anulado (que no toca Alegra) es otra cosa: lo
+ * hace quien factura (canManageOrders).
+ */
+export function canVoidInAlegra(auth: AuthContext): boolean {
+  return isOwner(auth) || auth.permissions.includes(PERMISSION_VOID_INVOICES);
 }
 
 /**

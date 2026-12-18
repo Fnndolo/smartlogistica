@@ -1,5 +1,6 @@
 export * from './auth.schema';
 export * from './vtex-connection.schema';
+export * from './order-void.schema';
 export * from './order.schema';
 export * from './order-thread.schema';
 export * from './push.schema';

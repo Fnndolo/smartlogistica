@@ -16,6 +16,8 @@ export interface CurrentUser {
   /** Tipado con el enum real: si aparece un rol nuevo, los gates no compilan
       hasta que se decida que ve y que no (ver @/lib/rbac). */
   role: TenantRole | null;
+  /** Permisos sueltos que el propietario da en Equipo (p. ej. anular en Alegra). */
+  permissions?: string[];
 }
 
 const CurrentUserContext = createContext<{ user: CurrentUser | null; isLoading: boolean }>({

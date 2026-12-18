@@ -81,6 +81,8 @@ export class WarehousesService {
       where: {
         warehouseId: { in: warehouses.map((w) => w.id) },
         events: { none: { type: { in: FINALIZED_EVENTS } } },
+        // Los marcados como ANULADOS viven en Anulados, no en la sede.
+        voidRequestedAt: null,
       },
       _count: { _all: true },
     });
@@ -114,7 +116,11 @@ export class WarehousesService {
       });
     }
     const count = await prisma.order.count({
-      where: { warehouseId: id, events: { none: { type: { in: FINALIZED_EVENTS } } } },
+      where: {
+        warehouseId: id,
+        events: { none: { type: { in: FINALIZED_EVENTS } } },
+        voidRequestedAt: null,
+      },
     });
     return this.toSummary(w, count);
   }

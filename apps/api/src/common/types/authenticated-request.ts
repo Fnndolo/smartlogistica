@@ -10,6 +10,8 @@ export interface AuthContext {
   activeTenantId: string | null;
   activeTenantSlug: string | null;
   role: TenantRole | null;
+  /** Permisos puntuales de su membresia, ademas del rol (ver common/rbac). */
+  permissions: string[];
 }
 
 export interface AuthenticatedRequest extends Request {

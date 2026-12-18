@@ -14,6 +14,7 @@ import {
   Check,
   ChevronDown,
   Download,
+  FileX2,
   Hand,
   Image as ImageIcon,
   Info,
@@ -61,7 +62,14 @@ import type {
 import { useCurrentUser } from '@/components/providers/current-user-provider';
 import { Button } from '@/components/ui/button';
 import { ApiError, api } from '@/lib/api-client';
-import { canManageOrders, canModerateChat, canSeeAudit, canUseWhatsapp, isAdmin } from '@/lib/rbac';
+import {
+  canManageOrders,
+  canModerateChat,
+  canSeeAudit,
+  canUseWhatsapp,
+  canVoidInAlegra,
+  isAdmin,
+} from '@/lib/rbac';
 import { cn, titleCaseName } from '@/lib/utils';
 
 import { setActiveChat } from './active-chat';
@@ -420,10 +428,14 @@ function DrawerContent({
     });
   }, [order.id, canManage, external, showGuide, qc]);
 
+  // Contabilidad (permiso de anular en Alegra) ve la factura de los ANULADOS
+  // aunque su rol no facture: ahi esta el estado y el boton de anular.
+  const showInvoice =
+    !external && (canManage || (canVoidInAlegra(me) && Boolean((detail ?? order).void)));
   const tabs: { id: Tab; label: string; icon: typeof Info }[] = [
     { id: 'conversacion', label: 'Conversación', icon: MessageSquare },
     { id: 'detalle', label: 'Detalle', icon: Info },
-    ...(canManage && !external
+    ...(showInvoice
       ? ([{ id: 'facturar', label: 'Facturar', icon: ReceiptText }] as {
           id: Tab;
           label: string;
@@ -501,6 +513,13 @@ function DrawerContent({
                   {platform.name}
                 </span>
                 <StatusPill status={order.status} />
+                {/* ANULADO: el detalle es la fuente fresca (la fila puede ser vieja). */}
+                {(detail ?? order).void ? (
+                  <span className="inline-flex shrink-0 items-center gap-[5px] whitespace-nowrap rounded-full bg-destructive/10 px-2.5 py-[3px] text-[11.5px] font-bold tracking-[0.01em] text-destructive">
+                    <FileX2 className="h-3 w-3" />
+                    {(detail ?? order).void?.alegraVoidedAt ? 'Anulado en Alegra' : 'Anulado'}
+                  </span>
+                ) : null}
                 {order.addressStatus === 'confirmed' ? (
                   <span className="inline-flex shrink-0 items-center gap-[5px] whitespace-nowrap rounded-full bg-emerald-500/10 px-2.5 py-[3px] text-[11.5px] font-bold tracking-[0.01em] text-emerald-600 dark:text-emerald-400">
                     <Check className="h-3 w-3" />
@@ -649,10 +668,11 @@ function DrawerContent({
         <TabPane tab="detalle" active={tab === 'detalle'} scroll>
           <DetalleTab order={order} detail={detail} onDeleted={onClose} />
         </TabPane>
-        {canManage && !external ? (
+        {showInvoice ? (
           <TabPane tab="facturar" active={tab === 'facturar'} scroll>
             <InvoicePanel
               orderId={order.id}
+              externalId={order.externalId}
               manual={order.provider === 'manual'}
               provider={order.provider}
               addiGuide={order.addiGuide ?? null}
@@ -3857,6 +3877,8 @@ function EventIcon({ type }: { type: string }) {
   if (type === 'wa_confirmation') return <MessageCircle className={cls} />;
   if (type === 'invoiced_product_mismatch') return <Smartphone className={cls} />;
   if (type === 'invoiced_incomplete') return <PackageMinus className={cls} />;
+  if (type === 'void_requested' || type === 'alegra_voided') return <FileX2 className={cls} />;
+  if (type === 'void_restored') return <Undo2 className={cls} />;
   return <Activity className={cls} />;
 }
 
@@ -3941,6 +3963,21 @@ function describeEvent(e: OrderEvent): string {
       return 'Guía enviada al cliente por WhatsApp 📲';
     case 'wa_guide_failed':
       return `La guía NO se entregó por WhatsApp (Meta: ${(e.data.error as string | undefined) ?? 'bloqueo de entrega'})`;
+    case 'void_requested': {
+      const n = (e.data.invoiceNumber as string | undefined) ?? '';
+      const why = typeof e.data.reason === 'string' ? ` · Motivo: ${e.data.reason}` : '';
+      return `Venta ANULADA${n ? ` (factura ${n})` : ''}, pendiente anular en Alegra${why}`;
+    }
+    case 'void_restored':
+      return 'Pedido restaurado: ya no está anulado';
+    case 'alegra_voided': {
+      const n = (e.data.invoiceNumber as string | undefined) ?? '';
+      if (e.data.alreadyVoid === true) {
+        return `Factura ${n} registrada como anulada (ya estaba anulada en Alegra)`.trim();
+      }
+      const pays = Array.isArray(e.data.payments) ? e.data.payments.length : 0;
+      return `Factura ${n} anulada en Alegra${pays ? ` junto con ${pays === 1 ? 'su pago' : `${pays} pagos`}` : ''}`;
+    }
     default:
       return e.type;
   }

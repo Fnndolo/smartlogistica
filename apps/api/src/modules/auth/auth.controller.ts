@@ -85,6 +85,7 @@ export class AuthController {
     activeTenantId: string | null;
     activeTenantSlug: string | null;
     role: string | null;
+    permissions: string[];
   }> {
     return {
       id: user.userId,
@@ -93,6 +94,7 @@ export class AuthController {
       activeTenantId: user.activeTenantId,
       activeTenantSlug: user.activeTenantSlug,
       role: user.role,
+      permissions: user.permissions,
     };
   }
 }

@@ -16,6 +16,8 @@ export interface ValidateResult {
   activeTenantId: string | null;
   activeTenantSlug: string | null;
   role: TenantRole | null;
+  /** Permisos puntuales de la membresia ('invoices.void'...). */
+  permissions: string[];
   refreshed: boolean;
 }
 
@@ -80,6 +82,7 @@ export class SessionService {
       activeTenantId: membership?.tenantId ?? null,
       activeTenantSlug: membership?.tenant.slug ?? null,
       role: membership?.role ?? null,
+      permissions: membership?.permissions ?? [],
       refreshed,
     };
   }

@@ -89,6 +89,9 @@ model Membership {
   userId    String
   tenantId  String
   role      TenantRole @default(OPERATOR)
+  /// Permisos puntuales ademas del rol ('invoices.void' = anular de verdad en
+  /// Alegra). Solo el propietario los concede; el propietario los tiene todos.
+  permissions String[] @default([])
   createdAt DateTime   @default(now())
 
   user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)

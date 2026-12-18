@@ -16,4 +16,6 @@ export interface SessionUser {
   activeTenantId: string | null;
   activeTenantSlug: string | null;
   role: TenantRole | null;
+  /** Permisos puntuales ademas del rol ('invoices.void' = anular en Alegra). */
+  permissions?: string[];
 }

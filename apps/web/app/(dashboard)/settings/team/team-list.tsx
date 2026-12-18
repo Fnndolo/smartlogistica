@@ -5,6 +5,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
   Check,
+  FileX2,
   Loader2,
   Plus,
   RefreshCw,
@@ -190,10 +191,14 @@ function MemberRow({
   roles: Role[];
 }) {
   const qc = useQueryClient();
+  const me = useCurrentUser();
+  // El permiso de anular en Alegra SOLO lo da o lo quita el propietario.
+  const ownerViewer = isOwner(me?.role);
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState(member.name ?? '');
   const [role, setRole] = useState<Role>(member.role);
   const [sedes, setSedes] = useState<string[]>(member.warehouseIds);
+  const [voidPerm, setVoidPerm] = useState(member.canVoidInvoices);
 
   const refresh = () => qc.invalidateQueries({ queryKey: ['members'] });
 
@@ -203,6 +208,8 @@ function MemberRow({
         ...(name.trim().length >= 2 ? { name: name.trim() } : {}),
         role,
         warehouseIds: role === 'OPERATOR' ? sedes : [],
+        // Un propietario ya puede siempre: no se toca su lista de permisos.
+        ...(ownerViewer && role !== 'OWNER' ? { canVoidInvoices: voidPerm } : {}),
       }),
     onSuccess: () => {
       toast.success('Miembro actualizado');
@@ -245,6 +252,9 @@ function MemberRow({
             </b>
             <Pill tone={rolePillTone(member.role)}>{ROLE_LABEL[member.role]}</Pill>
             {member.isYou ? <Pill tone="muted">Tú</Pill> : null}
+            {member.canVoidInvoices && member.role !== 'OWNER' ? (
+              <Pill tone="warn">Anula en Alegra</Pill>
+            ) : null}
           </div>
 
           <p className="mt-0.5 truncate text-[12px] text-hint" title={member.email}>
@@ -333,6 +343,13 @@ function MemberRow({
           {role === 'OPERATOR' ? (
             <SedePicker warehouses={warehouses} value={sedes} onChange={setSedes} />
           ) : null}
+          {ownerViewer ? (
+            <VoidPermissionSwitch
+              checked={role === 'OWNER' || voidPerm}
+              locked={role === 'OWNER'}
+              onChange={setVoidPerm}
+            />
+          ) : null}
           <div className="flex flex-wrap items-center gap-2">
             <Button
               className={cn(BTN_PRIMARY_CLS, BTN_SM_CLS)}
@@ -350,6 +367,7 @@ function MemberRow({
                 setName(member.name ?? '');
                 setRole(member.role);
                 setSedes(member.warehouseIds);
+                setVoidPerm(member.canVoidInvoices);
               }}
             >
               Cancelar
@@ -357,6 +375,57 @@ function MemberRow({
           </div>
         </div>
       ) : null}
+    </div>
+  );
+}
+
+/**
+ * Permiso de ANULAR EN ALEGRA (paso 2 de Anulados: factura + pagos). Solo lo
+ * ve el propietario; a un propietario no se le puede quitar.
+ */
+function VoidPermissionSwitch({
+  checked,
+  locked,
+  onChange,
+}: {
+  checked: boolean;
+  locked: boolean;
+  onChange: (v: boolean) => void;
+}) {
+  return (
+    <div className="flex items-start justify-between gap-4 rounded-[12px] border border-border bg-surface px-3.5 py-3">
+      <div className="min-w-0">
+        <p className="flex items-center gap-1.5 text-[13px] font-bold">
+          <FileX2 className="h-3.5 w-3.5 text-destructive" />
+          Anular facturas en Alegra
+        </p>
+        <p className="mt-0.5 max-w-[60ch] text-[12px] leading-[1.45] text-muted-foreground">
+          {locked
+            ? 'El propietario siempre puede.'
+            : 'Desde Anulados, anula de verdad la factura y sus pagos en Alegra (todas las sedes). Marcar una venta como anulada no necesita este permiso.'}
+        </p>
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        aria-label="Puede anular facturas en Alegra"
+        disabled={locked}
+        onClick={() => onChange(!checked)}
+        className={cn(
+          'relative mt-0.5 inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors motion-reduce:transition-none disabled:opacity-60',
+          checked ? 'border-transparent bg-accent' : 'border-border bg-muted',
+          FOCUS_RING,
+        )}
+      >
+        <span
+          aria-hidden
+          className={cn(
+            'inline-block h-[18px] w-[18px] rounded-full bg-white shadow-sm transition-transform motion-reduce:transition-none',
+            checked ? 'translate-x-[22px]' : 'translate-x-[2px]',
+          )}
+        />
+      </button>
     </div>
   );
 }
